@@ -54,7 +54,7 @@ lines = [
 for a in alertes[:20]:
     lines.append(
         f"• {a.get('titre', '?')} — {a.get('date_sortie', '?')} "
-        f"({a.get('type_sortie_label', '?')}) — {a.get('genres', '?')}"
+        f"({a.get('type_sortie_label', '?')}) — 📺 {a.get('plateforme', '?')} — {a.get('genres', '?')}"
     )
 if len(alertes) > 20:
     lines.append(f"… et {len(alertes) - 20} autres (voir bulletin complet)")
