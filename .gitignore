@@ -1,0 +1,8 @@
+# Secrets et données locales — jamais dans le dépôt
+.env
+sorties.db
+bulletin_*.txt
+bulletin_*.json
+err.log
+__pycache__/
+*.pyc

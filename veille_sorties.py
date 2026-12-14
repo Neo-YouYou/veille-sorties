@@ -1,0 +1,937 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+Veille des sorties : Films, Séries, K-dramas, Films coréens et Animes.
+
+Bibliothèque standard uniquement (urllib.request, json, sqlite3, argparse,
+datetime, pathlib, os).
+
+Modes :
+  python veille_sorties.py bulletin --mois AAAA-MM   # récapitulatif complet d'un mois
+  python veille_sorties.py check --jours N           # sorties des N prochains jours,
+                                                     # dédupliquées via sorties.db,
+                                                     # JSON propre prêt pour Telegram
+
+Clé API : TMDB_API_KEY=*** dans C:\\Users\\01TAM\\veille_sorties\\.env
+(ou variable d'environnement TMDB_API_KEY en fallback).
+"""
+
+import argparse
+import json
+import os
+import sqlite3
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from datetime import date, datetime, timedelta
+from pathlib import Path
+
+BASE_DIR = Path(__file__).resolve().parent
+ENV_FILE = BASE_DIR / ".env"
+DB_FILE = BASE_DIR / "sorties.db"
+API_BASE = "https://api.themoviedb.org/3"
+USER_AGENT = "veille-sorties/1.0"
+SLEEP = 0.25  # pause entre appels API (politesse / rate limit)
+
+# Catégories internes -> (libellé, pays plateformes, langue originale, genre)
+CATEGORIES = {
+    "film_us":         {"label": "Films USA",                  "pays": ["US"],       "lang": None, "genre": None, "media": "movie"},
+    "film_fr":         {"label": "Films France",               "pays": ["FR"],       "lang": None, "genre": None, "media": "movie"},
+    "film_coreen":     {"label": "Films coréens",              "pays": ["KR"],       "lang": "ko", "genre": None, "media": "movie"},
+    "serie_us":        {"label": "Séries USA",                 "pays": ["US"],       "lang": None, "genre": None, "media": "tv"},
+    "serie_fr":        {"label": "Séries France",              "pays": ["FR"],       "lang": None, "genre": None, "media": "tv"},
+    "serie_coreenne":  {"label": "Séries coréennes (K-dramas)","pays": ["KR"],       "lang": "ko", "genre": None, "media": "tv"},
+    "anime_japonais":  {"label": "Animes japonais",            "pays": ["JP"],       "lang": "ja", "genre": "16", "media": "tv"},
+}
+
+TYPE_LABELS = {
+    "streaming": "Streaming",
+    "vod": "VOD / numérique",
+    "bluray": "Blu-ray / physique",
+    "tv": "TV",
+    "nouvelle_serie": "Nouvelle série",
+    "nouvelle_saison": "Nouvelle saison",
+}
+
+# Identifiants de genres TMDb (films et séries partagent le même référentiel)
+# -> libellés français. Les genres inconnus sont simplement ignorés.
+GENRES_FR = {
+    28: "Action", 12: "Aventure", 16: "Animation", 35: "Comédie", 80: "Crime",
+    99: "Documentaire", 18: "Drame", 10751: "Familial", 14: "Fantastique",
+    36: "Historique", 27: "Horreur", 10402: "Musique", 9648: "Mystère",
+    10749: "Romance", 878: "Science-Fiction", 10770: "Téléfilm", 53: "Thriller",
+    10752: "Guerre", 37: "Western",
+    # spécifiques séries
+    10759: "Action & Aventure", 10762: "Jeunesse", 10763: "Actualités",
+    10764: "Télé-réalité", 10765: "Science-Fiction & Fantastique",
+    10766: "Feuilleton", 10767: "Talk-show", 10768: "Guerre & Politique",
+}
+
+
+def genres_fr(ids):
+    """Liste d'ids de genres TMDb -> libellés français (max 4)."""
+    labels = [GENRES_FR[g] for g in (ids or []) if g in GENRES_FR]
+    return ", ".join(labels[:4])
+
+# ---------------------------------------------------------------------------
+# Infrastructure
+# ---------------------------------------------------------------------------
+
+def load_api_key():
+    """Lit TMDB_API_KEY depuis .env, sinon depuis l'environnement."""
+    if ENV_FILE.exists():
+        for line in ENV_FILE.read_text(encoding="utf-8").splitlines():
+            line = line.strip()
+            if line.startswith("#") or "=" not in line:
+                continue
+            key, _, val = line.partition("=")
+            if key.strip() == "TMDB_API_KEY":
+                val = val.strip().strip('"').strip("'")
+                if val:
+                    return val
+    env_val = os.environ.get("TMDB_API_KEY", "").strip()
+    if env_val:
+        return env_val
+    sys.exit(
+        "Erreur : TMDB_API_KEY introuvable.\n"
+        f"Ajoute une ligne `TMDB_API_KEY=*** dans {ENV_FILE}\n"
+        "(copie .env.example vers .env et remplis la clé), ou exporte la "
+        "variable d'environnement TMDB_API_KEY."
+    )
+
+
+def tmdb_get(api_key, path, params=None):
+    """Appel GET à l'API TMDb v3. Renvoie le dict JSON ou None en cas d'erreur.
+    Si api_key est un JWT (v4 read access token), auth en Bearer ; sinon v3."""
+    q = dict(params or {})
+    headers = {"User-Agent": USER_AGENT, "Accept": "application/json"}
+    if api_key.startswith("eyJ") and api_key.count(".") == 2:
+        headers["Authorization"] = f"Bearer {api_key}"
+    else:
+        q["api_key"] = api_key
+    url = f"{API_BASE}{path}?{urllib.parse.urlencode(q)}"
+    req = urllib.request.Request(url, headers=headers)
+    try:
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as e:
+        if e.code == 404:
+            return None
+        sys.stderr.write(f"[TMDb] HTTP {e.code} sur {path} : {e.reason}\n")
+        return None
+    except Exception as e:  # réseau, timeout, JSON invalide...
+        sys.stderr.write(f"[TMDb] Erreur sur {path} : {e}\n")
+        return None
+    finally:
+        time.sleep(SLEEP)
+
+
+def init_db():
+    """Crée la base sorties.db et la table alertes_envoyees si besoin."""
+    conn = sqlite3.connect(DB_FILE)
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS alertes_envoyees (
+            id          INTEGER PRIMARY KEY AUTOINCREMENT,
+            tmdb_id     INTEGER NOT NULL,
+            media_type  TEXT NOT NULL CHECK(media_type IN ('movie','tv')),
+            categorie   TEXT NOT NULL,
+            pays        TEXT NOT NULL,
+            type_sortie TEXT NOT NULL,
+            titre       TEXT,
+            date_sortie TEXT,
+            date_envoi  TEXT
+        )
+        """
+    )
+    conn.execute(
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_alertes_unique "
+        "ON alertes_envoyees (tmdb_id, media_type, type_sortie)"
+    )
+    try:
+        conn.execute("ALTER TABLE alertes_envoyees ADD COLUMN genre TEXT")
+    except sqlite3.OperationalError:
+        pass  # colonne déjà présente
+    conn.commit()
+    return conn
+
+
+def deja_envoye(conn, tmdb_id, media_type, type_sortie):
+    row = conn.execute(
+        "SELECT 1 FROM alertes_envoyees WHERE tmdb_id=? AND media_type=? AND type_sortie=?",
+        (tmdb_id, media_type, type_sortie),
+    ).fetchone()
+    return row is not None
+
+
+def marquer_envoye(conn, item):
+    conn.execute(
+        "INSERT OR IGNORE INTO alertes_envoyees "
+        "(tmdb_id, media_type, categorie, pays, type_sortie, titre, genre, date_sortie, date_envoi) "
+        "VALUES (?,?,?,?,?,?,?,?,?)",
+        (
+            item["tmdb_id"], item["media_type"], item["categorie"], item["pays"],
+            item["type_sortie"], item["titre"], item.get("genres"),
+            item["date_sortie"],
+            datetime.now().isoformat(timespec="seconds"),
+        ),
+    )
+    conn.commit()
+
+
+# ---------------------------------------------------------------------------
+# Récupération / enrichissement des données
+# ---------------------------------------------------------------------------
+
+def titre_affiche(item):
+    """Titre original, sauf JP/KR -> titre international anglais."""
+    media = item["media_type"]
+    original = item.get("original_title") or item.get("original_name") or ""
+    anglais = item.get("title") or item.get("name") or original
+    if item.get("original_language") in ("ja", "ko"):
+        return anglais or original
+    return original or anglais
+
+
+def traduction_fr(api_key, item):
+    """Résumé français via l'endpoint /translations de TMDb (communauté).
+
+    Renvoie la version fr-FR si elle existe, sinon None.
+    """
+    media = item["media_type"]
+    tid = item["tmdb_id"]
+    if tid <= 0:  # id technique (AniList) -> recherche TMDb par titre
+        for mt in ("tv", "movie"):
+            data = tmdb_get(api_key, f"/search/{mt}",
+                            {"query": item.get("titre") or "", "language": "fr-FR"})
+            res = (data or {}).get("results") or []
+            if res:
+                tid = res[0]["id"]
+                media = mt
+                break
+        else:
+            return None
+    path = f"/movie/{tid}/translations" if media == "movie" else f"/tv/{tid}/translations"
+    data = tmdb_get(api_key, path)
+    for tr in (data or {}).get("translations", []) or []:
+        if (tr.get("iso_639_1") or "").lower().startswith("fr"):
+            ov = ((tr.get("data") or {}).get("overview") or "").strip()
+            if ov:
+                return ov
+    return None
+
+
+def traduire_texte_gtx(text, tl="fr"):
+    """Traduction automatique via Google Translate (endpoint gtx, sans clé).
+
+    Renvoie le texte traduit, ou None en cas d'échec (l'appelant garde
+    alors le texte d'origine).
+    """
+    if not text:
+        return None
+    url = ("https://translate.googleapis.com/translate_a/single"
+           f"?client=gtx&sl=auto&tl={tl}&dt=t&q=" + urllib.parse.quote(text))
+    try:
+        req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
+        with urllib.request.urlopen(req, timeout=15) as r:
+            data = json.loads(r.read().decode("utf-8", "replace"))
+        return "".join(seg[0] for seg in (data[0] or []) if seg and seg[0]).strip() or None
+    except Exception:
+        return None
+
+
+def resume_fr(api_key, item):
+    """Résumé en français ; traduction automatique (gtx) si le texte est en anglais."""
+    media = item["media_type"]
+    path = f"/movie/{item['tmdb_id']}" if media == "movie" else f"/tv/{item['tmdb_id']}"
+    # 1) overview dans la langue demandée (fr-FR si dispo)
+    ov = (item.get("overview") or "").strip()
+    # 2) détails en français
+    det = tmdb_get(api_key, path, {"language": "fr-FR"})
+    det_ov = (det or {}).get("overview", "").strip()
+    # 3) traduction communautaire française TMDb
+    tr = traduction_fr(api_key, item)
+    # candidat : premier texte disponible (priorité au FR existant)
+    cand = tr or det_ov or ov
+    if not cand:
+        # dernier recours : overview anglais
+        det = tmdb_get(api_key, path, {"language": "en-US"})
+        cand = (det or {}).get("overview", "").strip()
+        if not cand:
+            return ""
+    # traduction automatique en français (gtx, sans clé) ; si échec, texte d'origine
+    return traduire_texte_gtx(cand) or cand
+
+
+def lien_trailer(api_key, item):
+    """Lien YouTube direct (Trailer prioritaire, puis Teaser)."""
+    media = item["media_type"]
+    path = f"/movie/{item['tmdb_id']}/videos" if media == "movie" else f"/tv/{item['tmdb_id']}/videos"
+    data = tmdb_get(api_key, path, {"include_video_language": "fr,en,ja,ko,null"})
+    if not data:
+        return None
+    videos = [v for v in data.get("results", []) if v.get("site") == "YouTube" and v.get("key")]
+    if not videos:
+        return None
+    for type_pref in ("Trailer", "Teaser"):
+        for v in videos:
+            if v.get("type") == type_pref:
+                return f"https://www.youtube.com/watch?v={v['key']}"
+    return f"https://www.youtube.com/watch?v={videos[0]['key']}"
+
+
+def plateformes(api_key, item):
+    """Noms des plateformes (flatrate/rent/buy) pour le pays de la catégorie."""
+    media = item["media_type"]
+    path = f"/movie/{item['tmdb_id']}/watch/providers" if media == "movie" else f"/tv/{item['tmdb_id']}/watch/providers"
+    data = tmdb_get(api_key, path)
+    if not data:
+        return []
+    noms = []
+    for pays in item["pays_plateformes"]:
+        region = (data.get("results") or {}).get(pays)
+        if not region:
+            continue
+        for cle in ("flatrate", "rent", "buy", "free"):
+            for p in region.get(cle) or []:
+                nom = p.get("provider_name")
+                if nom and nom not in noms:
+                    noms.append(nom)
+    return noms
+
+
+def enrichir(api_key, item):
+    """Ajoute resume_fr, trailer, plateformes à un item brut."""
+    item["resume_fr"] = resume_fr(api_key, item)
+    item["trailer"] = lien_trailer(api_key, item)
+    item["plateformes"] = plateformes(api_key, item)
+    return item
+
+
+# ---------------------------------------------------------------------------
+# Sources complémentaires : TVMaze (séries) et AniList/Jikan (animes)
+# ---------------------------------------------------------------------------
+
+def _norm(s):
+    """Normalise un titre pour la comparaison (minuscules, sans accents/punctuation)."""
+    import unicodedata
+    s = unicodedata.normalize("NFKD", s or "")
+    s = "".join(c for c in s if not unicodedata.combining(c))
+    return "".join(ch for ch in s.lower() if ch.isalnum())
+
+
+def http_get_json(url, headers=None, timeout=30):
+    """GET JSON générique (TVMaze / Jikan). Renvoie None en cas d'erreur."""
+    h = {"User-Agent": USER_AGENT, "Accept": "application/json"}
+    h.update(headers or {})
+    req = urllib.request.Request(url, headers=h)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+    except Exception as e:
+        sys.stderr.write(f"[ext] Erreur sur {url} : {e}\n")
+        return None
+
+
+def tvmaze_get(path, params=None):
+    q = urllib.parse.urlencode(params or {})
+    url = f"https://api.tvmaze.com{path}" + (f"?{q}" if q else "")
+    return http_get_json(url)
+
+
+def tvmaze_enrich(items, d1, d2):
+    """Enrichit les items séries avec les dates/réseaux TVMaze (sans doublons).
+
+    Pour chaque item TMDb dont le titre correspond à une série du planning
+    TVMaze sur [d1, d2], on ajoute le réseau/webChannel comme plateforme et
+    on n'écrase la date que si TVMaze la donne dans la période.
+    """
+    if not items:
+        return items
+    by_name = {}
+    # /schedule/web et /schedule donnent le planning complet ; on filtre par date.
+    seen = set()
+    for path in ("/schedule/web", "/schedule"):
+        for entry in tvmaze_get(path) or []:
+            show = (entry.get("_embedded") or {}).get("show") or entry.get("show") or {}
+            name = show.get("name")
+            air = entry.get("airdate")
+            if not name or not air:
+                continue
+            if not (d1.isoformat() <= air[:10] <= d2.isoformat()):
+                continue
+            key = (show.get("id"), air)
+            if key in seen:
+                continue
+            seen.add(key)
+            by_name.setdefault(_norm(name), []).append(entry)
+    for it in items:
+        entries = by_name.get(_norm(it["titre"]))
+        if not entries:
+            continue
+        for e in entries:
+            show = (e.get("_embedded") or {}).get("show") or e.get("show") or {}
+            net = show.get("network") or show.get("webChannel") or {}
+            nom = net.get("name")
+            if nom and nom not in it["plateformes"]:
+                it["plateformes"].append(nom)
+            # date de diffusion précise si elle tombe dans la période
+            air = e.get("airdate") or e.get("airdate_utc")
+            if air and d1.isoformat() <= air[:10] <= d2.isoformat():
+                it["date_sortie"] = air[:10]
+    return items
+
+
+# Genres AniList (noms anglais) -> français
+ANILIST_GENRES_FR = {
+    "Action": "Action", "Adventure": "Aventure", "Comedy": "Comédie",
+    "Drama": "Drame", "Fantasy": "Fantastique", "Horror": "Horreur",
+    "Mystery": "Mystère", "Romance": "Romance", "Sci-Fi": "Science-Fiction",
+    "Thriller": "Thriller", "Slice of Life": "Tranche de vie",
+    "Sports": "Sport", "Music": "Musique", "Supernatural": "Surnaturel",
+    "Psychological": "Psychologique", "School": "Scolaire",
+    "Mahou Shoujo": "Magical Girls", "Mecha": "Mecha", "Talk-show": "Talk-show",
+    "Historical": "Historique", "Crime": "Crime", "Western": "Western",
+}
+
+
+def anilist_post(query, variables):
+    req = urllib.request.Request(
+        "https://graphql.anilist.co",
+        data=json.dumps({"query": query, "variables": variables}).encode("utf-8"),
+        headers={"Content-Type": "application/json", "User-Agent": USER_AGENT,
+                 "Accept": "application/json"},
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+    except Exception as e:
+        sys.stderr.write(f"[AniList] Erreur : {e}\n")
+        return None
+
+
+ANILIST_QUERY = """
+query($g:Int!,$l:Int!){
+  Page(page:1,perPage:500){
+    airingSchedules(airingAt_greater:$g,airingAt_lesser:$l,sort:TIME){
+      airingAt
+      episode
+      media{
+        id idMal format countryOfOrigin season
+        title{ romaji english }
+        genres
+        trailer{ id site }
+        coverImage{ large }
+      }
+    }
+  }
+}
+"""
+
+
+def jikan_trailer(mal_id):
+    """Secours Jikan : bande-annonce YouTube d'un anime (rate limit ~1 req/s)."""
+    if not mal_id:
+        return None
+    for tentative in range(2):  # un retry en cas de timeout
+        time.sleep(1)
+        try:
+            data = http_get_json(f"https://api.jikan.moe/v4/anime/{mal_id}/videos", timeout=15)
+        except Exception:
+            if tentative == 0:
+                continue
+            return None
+        for tr in (data or {}).get("data", {}).get("trailers", []) or []:
+            if tr.get("youtube_id"):
+                return f"https://www.youtube.com/watch?v={tr['youtube_id']}"
+    return None
+
+
+def anilist_animes(d1, d2):
+    """Nouvelles séries/saisons d'animes JP via AniList (prioritaire), Jikan en secours."""
+    g = int(time.mktime(d1.timetuple()))
+    l = int(time.mktime((d2 + timedelta(days=1)).timetuple()))
+    data = anilist_post(ANILIST_QUERY, {"g": g, "l": l})
+    data = (data or {}).get("data") or {}
+    items = []
+    for sch in (data or {}).get("Page", {}).get("airingSchedules", []) or []:
+        med = sch.get("media") or {}
+        if med.get("countryOfOrigin") != "JP":
+            continue
+        if med.get("format") not in ("TV", "ONA"):
+            continue
+        d = date.fromtimestamp(sch.get("airingAt", 0))
+        if not (d1 <= d <= d2):
+            continue
+        t = med.get("title") or {}
+        titre = t.get("english") or t.get("romaji") or f"Anime {med.get('id')}"
+        trailer = None
+        tr = med.get("trailer") or {}
+        if (tr.get("site") or "").lower() == "youtube" and tr.get("id"):
+            trailer = f"https://www.youtube.com/watch?v={tr['id']}"
+        if not trailer:
+            trailer = jikan_trailer(med.get("idMal"))
+        genres = ", ".join(ANILIST_GENRES_FR.get(g, g) for g in (med.get("genres") or [])[:4])
+        items.append({
+            "tmdb_id": -2000000 - (med.get("id") or 0), "media_type": "tv",
+            "categorie": "anime_japonais", "pays": "JP", "pays_plateformes": ["JP"],
+            "date_sortie": d.isoformat(), "genres": genres, "titre": titre,
+            "type_sortie": "nouvelle_serie" if sch.get("episode") == 1 else "nouvelle_saison",
+            "saison": med.get("season"), "resume_fr": "", "trailer": trailer,
+            "plateformes": [], "source": "anilist",
+            "poster_url": ((med.get("coverImage") or {}).get("large")) or "",
+        })
+    return items
+
+
+# ---------------------------------------------------------------------------
+# Découverte TMDb
+# ---------------------------------------------------------------------------
+
+def discover_films(api_key, cat, d1, d2, max_items):
+    """Films : sorties numériques (type 4) et physiques (type 5) via release_dates."""
+    cfg = CATEGORIES[cat]
+    params = {
+        "include_adult": "false",
+        "sort_by": "primary_release_date.asc",
+        "primary_release_date.gte": d1.isoformat(),
+        "primary_release_date.lte": d2.isoformat(),
+        "with_watch_monetization_types": "flatrate|buy|rent",
+        "language": "fr-FR",
+        "page": 1,
+    }
+    if cfg["lang"]:
+        params["with_original_language"] = cfg["lang"]
+    if cfg["pays"]:
+        params["with_origin_country"] = "|".join(cfg["pays"])
+    results = []
+    for page in (1, 2):
+        params["page"] = page
+        data = tmdb_get(api_key, "/discover/movie", params)
+        if not data:
+            break
+        results.extend(data.get("results", []))
+        if page >= data.get("total_pages", 1) or len(results) >= max_items:
+            break
+    results = results[:max_items]
+    # Les rubriques "Films USA" et "Films France" excluent les originaux
+    # KO/JA (rubriques dédiées coréennes / animes)
+    if cat in ("film_us", "film_fr"):
+        results = [r for r in results if (r.get("original_language") or "") not in ("ko", "ja")]
+
+    items = []
+    for r in results:
+        base = {
+            "tmdb_id": r["id"], "media_type": "movie", "categorie": cat,
+            "pays": ",".join(cfg["pays"]), "pays_plateformes": cfg["pays"],
+            "date_sortie": r.get("release_date"),
+            "genres": genres_fr(r.get("genre_ids")),
+            "titre": titre_affiche({"original_title": r.get("original_title"),
+                                    "title": r.get("title"),
+                                    "original_language": r.get("original_language"),
+                                    "media_type": "movie"}),
+            "overview": r.get("overview"),
+            "poster_path": r.get("poster_path"),
+        }
+        # types de sortie réels via release_dates + dates USA / France
+        # Mapping TMDb : 3 = Digital/VOD, 4 = Physical/Blu-ray, 5 = TV
+        det = tmdb_get(api_key, f"/movie/{r['id']}/release_dates")
+        types = set()
+        date_us = date_fr = None
+        if det:
+            for res in det.get("results", []):
+                iso = res.get("iso_3166_1")
+                for rd in res.get("release_dates", []) or []:
+                    t = rd.get("type")
+                    if t in (3, 4, 5):
+                        types.add(t)
+                    rd_date = (rd.get("release_date") or "")[:10]
+                    if not rd_date:
+                        continue
+                    if iso == "US" and (date_us is None or rd_date < date_us):
+                        date_us = rd_date
+                    if iso == "FR" and (date_fr is None or rd_date < date_fr):
+                        date_fr = rd_date
+        base["date_us"] = date_us
+        base["date_fr"] = date_fr
+        if 3 in types:
+            it = dict(base, type_sortie="streaming")  # numérique/VOD/streaming
+            items.append(enrichir(api_key, it))
+        if 4 in types:
+            it = dict(base, type_sortie="bluray")
+            items.append(enrichir(api_key, it))
+        if 5 in types:
+            it = dict(base, type_sortie="tv")
+            items.append(enrichir(api_key, it))
+        if not types:
+            # pas de release_dates exploitables -> on suppose numérique
+            it = dict(base, type_sortie="vod")
+            items.append(enrichir(api_key, it))
+    return items
+
+
+def discover_series_nouvelles(api_key, cat, d1, d2, max_items):
+    """Nouvelles séries : first_air_date dans la période."""
+    cfg = CATEGORIES[cat]
+    params = {
+        "include_adult": "false",
+        "sort_by": "popularity.desc",
+        "first_air_date.gte": d1.isoformat(),
+        "first_air_date.lte": d2.isoformat(),
+        "with_origin_country": "|".join(cfg["pays"]),
+        "language": "fr-FR",
+        "page": 1,
+    }
+    if cfg["lang"]:
+        params["with_original_language"] = cfg["lang"]
+    data = tmdb_get(api_key, "/discover/tv", params)
+    results = (data or {}).get("results", [])[:max_items]
+    items = []
+    for r in results:
+        base = {
+            "tmdb_id": r["id"], "media_type": "tv", "categorie": cat,
+            "pays": ",".join(cfg["pays"]), "pays_plateformes": cfg["pays"],
+            "date_sortie": r.get("first_air_date"),
+            "genres": genres_fr(r.get("genre_ids")),
+            "titre": titre_affiche({"original_name": r.get("original_name"),
+                                    "name": r.get("name"),
+                                    "original_language": r.get("original_language"),
+                                    "media_type": "tv"}),
+            "overview": r.get("overview"),
+            "poster_path": r.get("poster_path"),
+            "type_sortie": "nouvelle_serie",
+        }
+        items.append(enrichir(api_key, base))
+    return items
+
+
+def discover_series_saisons(api_key, cat, d1, d2, max_series=20):
+    """Nouvelles saisons : séries populaires de la catégorie dont une saison
+    a une air_date dans la période."""
+    cfg = CATEGORIES[cat]
+    params = {
+        "include_adult": "false",
+        "sort_by": "popularity.desc",
+        "language": "fr-FR",
+        "page": 1,
+    }
+    if cfg["lang"]:
+        params["with_original_language"] = cfg["lang"]
+    if cfg["pays"]:
+        params["with_origin_country"] = "|".join(cfg["pays"])
+    data = tmdb_get(api_key, "/discover/tv", params)
+    candidates = (data or {}).get("results", [])[:max_series]
+    items = []
+    for r in candidates:
+        det = tmdb_get(api_key, f"/tv/{r['id']}")
+        if not det:
+            continue
+        for s in det.get("seasons", []) or []:
+            air = s.get("air_date")
+            if not air or s.get("season_number", 0) == 0:
+                continue
+            if d1.isoformat() <= air <= d2.isoformat():
+                base = {
+                    "tmdb_id": r["id"], "media_type": "tv", "categorie": cat,
+                    "pays": ",".join(cfg["pays"]), "pays_plateformes": cfg["pays"],
+                    "date_sortie": air,
+                    "genres": genres_fr(det.get("genre_ids")),
+                    "titre": titre_affiche({"original_name": det.get("original_name"),
+                                            "name": det.get("name"),
+                                            "original_language": det.get("original_language"),
+                                            "media_type": "tv"}),
+                    "overview": det.get("overview") or r.get("overview"),
+                    "poster_path": det.get("poster_path") or r.get("poster_path"),
+                    "type_sortie": "nouvelle_saison",
+                    "saison": s.get("season_number"),
+                    "episodes": s.get("episode_count"),
+                }
+                items.append(enrichir(api_key, base))
+    return items
+
+
+def dates_pays(api_key, it, d1, d2):
+    """Dates de sortie USA et France d'un film via /movie/{id}/release_dates.
+
+    Retourne {"US": "AAAA-MM-JJ" ou None, "FR": ...}. La date USA est la
+    première sortie (théâtre, VOD, etc.) ; la date FR la première sortie
+    dans la fenêtre [d1, d2] si possible.
+    """
+    res = {"US": None, "FR": None}
+    try:
+        det = tmdb_get(api_key, f"/movie/{it['tmdb_id']}/release_dates")
+    except Exception as e:
+        print(f"[dates] Erreur sur {it['tmdb_id']} : {e}", file=sys.stderr)
+        return res
+    if not det:
+        return res
+    for pays in ("US", "FR"):
+        meilleure = None
+        for r in det.get("results", []):
+            if r.get("iso_3166_1") != pays:
+                continue
+            for e in r.get("release_dates", []):
+                rd = (e.get("release_date") or "")[:10]
+                if not rd or len(rd) != 10:
+                    continue
+                if meilleure is None or rd < meilleure:
+                    meilleure = rd
+        res[pays] = meilleure
+    return res
+
+
+def collecter(api_key, cat, d1, d2, max_items, max_series):
+    """Toutes les sorties d'une catégorie sur [d1, d2].
+
+    Filtre strict : on ne garde que les titres dont la sortie PREMIÈRE
+    (release_date pour un film, first_air_date / air_date d'une saison pour
+    une série) est >= d1. Les vieux films qui ne sortent en VOD/Blu-ray que
+    maintenant sont ainsi exclus.
+    """
+    media = CATEGORIES[cat]["media"]
+    items = []
+    if media == "movie":
+        items = discover_films(api_key, cat, d1, d2, max_items)
+    else:
+        items = discover_series_nouvelles(api_key, cat, d1, d2, max_series)
+        items += discover_series_saisons(api_key, cat, d1, d2, max_series)
+        # Complément TVMaze : réseaux + dates de diffusion précises (sans doublons)
+        items = tvmaze_enrich(items, d1, d2)
+        # Animes : AniList en priorité, fusion sans doublon avec TMDb
+        if cat == "anime_japonais":
+            vus = {_norm(it["titre"]) for it in items}
+            for it in anilist_animes(d1, d2):
+                if _norm(it["titre"]) not in vus:
+                    items.append(it)
+                    vus.add(_norm(it["titre"]))
+    # dédup interne (même id + même type) + filtre sur la date de première sortie
+    vus = set()
+    uniq = []
+    for it in items:
+        ds = it.get("date_sortie") or ""
+        if ds and ds < d1.isoformat():
+            continue  # sortie première trop ancienne -> exclu
+        k = (it["tmdb_id"], it["type_sortie"])
+        if k not in vus:
+            vus.add(k)
+            uniq.append(it)
+    # Films : dates de sortie USA + France (si dispo) via release_dates
+    if media == "movie":
+        for it in uniq:
+            it["dates_pays"] = dates_pays(api_key, it, d1, d2)
+    return uniq
+
+
+# ---------------------------------------------------------------------------
+# Modes
+# ---------------------------------------------------------------------------
+
+def mois_plage(mois):
+    try:
+        y, m = (int(x) for x in mois.split("-"))
+        d1 = date(y, m, 1)
+        d2 = date(y + 1, 1, 1) - timedelta(days=1) if m == 12 else date(y, m + 1, 1) - timedelta(days=1)
+        return d1, d2
+    except Exception:
+        sys.exit(f"Mois invalide : {mois} (format attendu AAAA-MM)")
+
+
+def formater_item(it):
+    lignes = [f"  • {it['titre']} — {it['date_sortie'] or '?'} ({TYPE_LABELS.get(it['type_sortie'], it['type_sortie'])})"]
+    if it.get("saison"):
+        lignes[0] += f" — saison {it['saison']}"
+    dp = it.get("dates_pays")
+    if dp:
+        us = dp.get("US") or "non renseignée"
+        fr = dp.get("FR") or "non renseignée"
+        lignes.append(f"    🇺🇸 Sortie USA : {us}   🇫🇷 Sortie France : {fr}")
+    if it.get("genres"):
+        lignes.append(f"    🎭 Genre : {it['genres']}")
+    if it["plateformes"]:
+        lignes.append(f"    Plateformes : {', '.join(it['plateformes'])}")
+    if it["trailer"]:
+        lignes.append(f"    Bande-annonce : {it['trailer']}")
+    res = it["resume_fr"]
+    if res:
+        if len(res) > 300:
+            res = res[:297].rstrip() + "…"
+        lignes.append(f"    Résumé : {res}")
+    return "\n".join(lignes)
+
+
+def mode_bulletin(api_key, mois, max_items, max_series):
+    d1, d2 = mois_plage(mois)
+    conn = init_db()
+    conn.close()
+    print(f"BULLETIN DES SORTIES — {mois} ({d1.isoformat()} → {d2.isoformat()})")
+    print("=" * 60)
+    for cat, cfg in CATEGORIES.items():
+        items = collecter(api_key, cat, d1, d2, max_items, max_series)
+        print(f"\n### {cfg['label']} ({len(items)})")
+        if not items:
+            print("  (aucune sortie détectée)")
+        for it in sorted(items, key=lambda x: x["date_sortie"] or ""):
+            print(formater_item(it))
+    print("\n" + "=" * 60)
+    print(f"Généré le {datetime.now().isoformat(timespec='seconds')}")
+
+
+def mode_check(api_key, jours, max_items, max_series):
+    d1 = date.today()
+    d2 = d1 + timedelta(days=jours)
+    conn = init_db()
+    alertes = []
+    for cat, cfg in CATEGORIES.items():
+        for it in collecter(api_key, cat, d1, d2, max_items, max_series):
+            if deja_envoye(conn, it["tmdb_id"], it["media_type"], it["type_sortie"]):
+                continue
+            marquer_envoye(conn, it)
+            alertes.append({
+                "tmdb_id": it["tmdb_id"],
+                "media_type": it["media_type"],
+                "categorie": it["categorie"],
+                "categorie_label": cfg["label"],
+                "pays": it["pays"],
+                "type_sortie": it["type_sortie"],
+                "type_sortie_label": TYPE_LABELS.get(it["type_sortie"], it["type_sortie"]),
+                "titre": it["titre"],
+                "genres": it.get("genres"),
+                "date_sortie": it["date_sortie"],
+                "dates_pays": it.get("dates_pays"),
+                "saison": it.get("saison"),
+                "plateformes": it["plateformes"],
+                "resume_fr": it["resume_fr"],
+                "trailer": it["trailer"],
+            })
+    conn.close()
+    sortie = {
+        "genere_le": datetime.now().isoformat(timespec="seconds"),
+        "periode": {"du": d1.isoformat(), "au": d2.isoformat(), "jours": jours},
+        "nombre_alertes": len(alertes),
+        "alertes": alertes,
+    }
+    print(json.dumps(sortie, ensure_ascii=False, indent=2))
+
+
+# ---------------------------------------------------------------------------
+# Site web statique (GitHub Pages) : docs/data.json + docs/index.html
+# ---------------------------------------------------------------------------
+
+def _git(args, timeout=120):
+    """Lance git dans BASE_DIR ; renvoie (returncode, sortie combinée)."""
+    import subprocess
+    try:
+        r = subprocess.run(["git"] + args, cwd=str(BASE_DIR),
+                           capture_output=True, text=True, timeout=timeout)
+        return r.returncode, ((r.stdout or "") + (r.stderr or "")).strip()
+    except Exception as e:
+        return 1, str(e)
+
+
+def publier_git():
+    """Commit + push de docs/ si data.json a changé ; jamais bloquant."""
+    if not (BASE_DIR / ".git").exists():
+        print("Git : pas de dépôt local, push ignoré")
+        return
+    _git(["add", "docs/data.json", "docs/index.html"])
+    rc, _ = _git(["diff", "--cached", "--quiet"])
+    if rc == 0:
+        print("Git : data.json inchangé, pas de commit")
+        return
+    rc, out = _git(["commit", "-m",
+                    f"Site : mise à jour data.json {datetime.now().isoformat(timespec='seconds')}"])
+    print("Git commit :", out[:200] or "OK")
+    rc, _ = _git(["remote", "get-url", "origin"])
+    if rc != 0:
+        print("Git : pas de remote origin, push ignoré")
+        return
+    rc, out = _git(["push", "origin", "main"], timeout=180)
+    print("Git push :", "OK" if rc == 0 else f"échec ({out[:200]})")
+
+
+def mode_site(api_key, mois, max_items, max_series):
+    """Collecte les sorties d'un mois et les exporte vers docs/data.json,
+    puis pousse vers GitHub. Les autres mois déjà présents sont conservés."""
+    d1, d2 = mois_plage(mois)
+    docs = BASE_DIR / "docs"
+    docs.mkdir(exist_ok=True)
+
+    # Conserver les items des autres mois déjà exportés
+    anciens = []
+    data_file = docs / "data.json"
+    if data_file.exists():
+        try:
+            anciens = json.loads(data_file.read_text(encoding="utf-8")).get("items", [])
+        except Exception:
+            anciens = []
+    garde = [it for it in anciens if (it.get("date_sortie") or "")[:7] != mois]
+
+    items = []
+    for cat, cfg in CATEGORIES.items():
+        for it in collecter(api_key, cat, d1, d2, max_items, max_series):
+            poster = it.get("poster_url") or ""
+            if not poster and it.get("poster_path"):
+                poster = f"https://image.tmdb.org/t/p/w500{it['poster_path']}"
+            items.append({
+                "titre": it["titre"],
+                "categorie": cat,
+                "categorie_label": cfg["label"],
+                "genre_fr": it.get("genres") or "",
+                "plateforme_ou_format": ", ".join(it["plateformes"]) or TYPE_LABELS.get(it["type_sortie"], it["type_sortie"]),
+                "date_sortie": it.get("date_sortie"),
+                "mois": (it.get("date_sortie") or "")[:7],
+                "resume_fr": it.get("resume_fr") or "",
+                "trailer_url": it.get("trailer") or "",
+                "poster_url": poster,
+                "type_sortie": TYPE_LABELS.get(it["type_sortie"], it["type_sortie"]),
+            })
+
+    data = {
+        "genere_le": datetime.now().isoformat(timespec="seconds"),
+        "mois_courant": mois,
+        "nb_items": len(items) + len(garde),
+        "items": garde + items,
+    }
+    data_file.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+    print(f"Site : {len(items)} items pour {mois} (+{len(garde)} d'autres mois) -> docs/data.json")
+    publier_git()
+
+
+# ---------------------------------------------------------------------------
+# CLI
+# ---------------------------------------------------------------------------
+
+def main():
+    ap = argparse.ArgumentParser(description="Veille des sorties films/séries/animes via TMDb.")
+    sub = ap.add_subparsers(dest="mode", required=True)
+
+    b = sub.add_parser("bulletin", help="Récapitulatif complet d'un mois, par catégorie")
+    b.add_argument("--mois", required=True, help="Mois ciblé, format AAAA-MM (ex : 2026-12)")
+    b.add_argument("--max-items", type=int, default=40, help="Max films/nouvelles séries par catégorie (défaut 40)")
+    b.add_argument("--max-series", type=int, default=20, help="Max séries populaires analysées pour les nouvelles saisons (défaut 20)")
+
+    c = sub.add_parser("check", help="Sorties des N prochains jours, dédupliquées, JSON Telegram")
+    c.add_argument("--jours", type=int, default=7, help="Nombre de jours à surveiller (défaut 7)")
+    c.add_argument("--max-items", type=int, default=40, help="Max films/nouvelles séries par catégorie (défaut 40)")
+    c.add_argument("--max-series", type=int, default=20, help="Max séries populaires analysées pour les nouvelles saisons (défaut 20)")
+
+    s = sub.add_parser("site", help="Export docs/data.json pour le site GitHub Pages + push Git")
+    s.add_argument("--mois", required=True, help="Mois ciblé, format AAAA-MM (ex : 2026-12)")
+    s.add_argument("--max-items", type=int, default=60, help="Max films/nouvelles séries par catégorie (défaut 60)")
+    s.add_argument("--max-series", type=int, default=20, help="Max séries populaires analysées pour les nouvelles saisons (défaut 20)")
+
+    args = ap.parse_args()
+    api_key = load_api_key()
+
+    if args.mode == "bulletin":
+        mode_bulletin(api_key, args.mois, args.max_items, args.max_series)
+    elif args.mode == "site":
+        mode_site(api_key, args.mois, args.max_items, args.max_series)
+    else:
+        mode_check(api_key, args.jours, args.max_items, args.max_series)
+
+
+if __name__ == "__main__":
+    main()
