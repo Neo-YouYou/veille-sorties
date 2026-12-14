@@ -283,22 +283,66 @@ def lien_trailer(api_key, item):
 
 
 def plateformes(api_key, item):
-    """Noms des plateformes (flatrate/rent/buy) pour le pays de la catégorie."""
+    """Plateformes de diffusion : TMDb watch/providers (FR d'abord, repli US,
+    puis pays de la rubrique), networks pour les séries TMDb, externalLinks
+    (AniList) / streaming (Jikan) pour les animes. Repli propre si vide."""
     media = item["media_type"]
-    path = f"/movie/{item['tmdb_id']}/watch/providers" if media == "movie" else f"/tv/{item['tmdb_id']}/watch/providers"
-    data = tmdb_get(api_key, path)
-    if not data:
-        return []
+    tmdb_id = item["tmdb_id"]
     noms = []
-    for pays in item["pays_plateformes"]:
-        region = (data.get("results") or {}).get(pays)
-        if not region:
-            continue
-        for cle in ("flatrate", "rent", "buy", "free"):
-            for p in region.get(cle) or []:
-                nom = p.get("provider_name")
-                if nom and nom not in noms:
-                    noms.append(nom)
+
+    def add(ns):
+        for n in ns:
+            if n and n not in noms:
+                noms.append(n)
+
+    if media in ("movie", "tv"):
+        # Régions : FR en priorité, repli US, puis pays de la rubrique (KR/JP)
+        regions = list(dict.fromkeys(
+            ["FR", "US"] + list(item.get("pays_plateformes") or [])))
+        for region in regions:
+            path = (f"/movie/{tmdb_id}/watch/providers" if media == "movie"
+                     else f"/tv/{tmdb_id}/watch/providers")
+            data = tmdb_get(api_key, path, {"region": region})
+            rp = (data.get("results") or {}).get(region) or {}
+            for cle in ("flatrate", "rent", "buy", "free"):
+                for p in rp.get(cle) or []:
+                    add([p.get("provider_name")])
+        # Séries TMDb : si toujours vide, réseau d'origine via /tv/{id}
+        if not noms and media == "tv":
+            data = tmdb_get(api_key, f"/tv/{tmdb_id}", {})
+            add([n.get("name") for n in (data or {}).get("networks") or []])
+    elif media == "anime" or item.get("categorie") == "anime_japonais":
+        # Anime : externalLinks AniList (type STREAMING), repli Jikan /streaming
+        mal_id = abs(item.get("id_mal") or 0)
+        if not mal_id:
+            # AniList : récupérer idMal puis externalLinks en un seul appel
+            try:
+                query = """query ($id: Int) {
+                  Media(id: $id, type: ANIME) { idMal externalLinks { site type } }
+                }"""
+                payload = json.dumps({"query": query, "variables": {"id": abs(tmdb_id) - 2000000}}).encode("utf-8")
+                req = urllib.request.Request(ANILIST, data=payload, headers={
+                    "User-Agent": "veille-sorties/1.0", "Content-Type": "application/json"})
+                with urllib.request.urlopen(req, timeout=20) as resp:
+                    data = json.loads(resp.read().decode("utf-8"))
+                m = (data.get("data") or {}).get("Media") or {}
+                mal_id = m.get("idMal") or 0
+                for link in m.get("externalLinks") or []:
+                    if link.get("type") == "STREAMING":
+                        add([link.get("site")])
+            except Exception:
+                pass
+        if not noms and mal_id:
+            try:
+                data = json.loads(get_json(
+                    f"https://api.jikan.moe/v4/anime/{mal_id}/streaming", timeout=20))
+                add([s.get("name") for s in data.get("data", [])])
+            except Exception:
+                pass
+        if not noms:
+            noms = ["Diffusion TV / Streaming Japon"]
+    if not noms:
+        noms = ["Plateforme à confirmer"]
     return noms
 
 
@@ -307,6 +351,8 @@ def enrichir(api_key, item):
     item["resume_fr"] = resume_fr(api_key, item)
     item["trailer"] = lien_trailer(api_key, item)
     item["plateformes"] = plateformes(api_key, item)
+    # Plateforme principale (badge site + ligne Telegram)
+    item["plateforme"] = item["plateformes"][0] if item["plateformes"] else "Plateforme à confirmer"
     return item
 
 
@@ -749,8 +795,8 @@ def formater_item(it):
         lignes.append(f"    🇺🇸 Sortie USA : {us}   🇫🇷 Sortie France : {fr}")
     if it.get("genres"):
         lignes.append(f"    🎭 Genre : {it['genres']}")
-    if it["plateformes"]:
-        lignes.append(f"    Plateformes : {', '.join(it['plateformes'])}")
+    plat = it.get("plateforme") or (", ".join(it["plateformes"]) if it.get("plateformes") else "Plateforme à confirmer")
+    lignes.append(f"    📺 Plateforme : {plat}")
     if it["trailer"]:
         lignes.append(f"    Bande-annonce : {it['trailer']}")
     res = it["resume_fr"]
@@ -801,6 +847,7 @@ def mode_check(api_key, jours, max_items, max_series):
                 "date_sortie": it["date_sortie"],
                 "dates_pays": it.get("dates_pays"),
                 "saison": it.get("saison"),
+                "plateforme": it.get("plateforme") or (", ".join(it["plateformes"]) if it.get("plateformes") else "Plateforme à confirmer"),
                 "plateformes": it["plateformes"],
                 "resume_fr": it["resume_fr"],
                 "trailer": it["trailer"],
@@ -879,6 +926,7 @@ def mode_site(api_key, mois, max_items, max_series):
                 "categorie": cat,
                 "categorie_label": cfg["label"],
                 "genre_fr": it.get("genres") or "",
+                "plateforme": it.get("plateforme") or (", ".join(it["plateformes"]) if it.get("plateformes") else "Plateforme à confirmer"),
                 "plateforme_ou_format": ", ".join(it["plateformes"]) or TYPE_LABELS.get(it["type_sortie"], it["type_sortie"]),
                 "date_sortie": it.get("date_sortie"),
                 "mois": (it.get("date_sortie") or "")[:7],
