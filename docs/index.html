@@ -201,6 +201,8 @@ async function boot() {
     b.className = "chip" + (p === platFilter ? " active" : "");
     if (p === "Toutes") {
       b.textContent = "📺 Toutes plateformes";
+    } else if (p === "Plateforme à confirmer") {
+      b.textContent = "📺 À confirmer";
     } else {
       const m = platLogo(p);
       b.innerHTML = `<span class="pl" style="background:${m.bg};color:${m.fg};width:14px;height:14px;font-size:.55rem">${m.ch}</span> ${p}`;
