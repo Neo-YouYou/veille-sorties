@@ -53,6 +53,12 @@
   .title { font-size: .85rem; font-weight: 600; line-height: 1.25; }
   .meta { font-size: .7rem; color: var(--muted); line-height: 1.35; }
   .cat { font-size: .65rem; color: var(--accent); text-transform: uppercase; letter-spacing: .5px; }
+  .badge {
+    font-size: .68rem; color: var(--text); background: var(--card2);
+    border: 1px solid var(--line); border-radius: 6px; padding: 2px 8px;
+    display: inline-block; align-self: flex-start; line-height: 1.4;
+  }
+  .badge.plat-none { color: var(--muted); font-style: italic; }
   .resume {
     font-size: .72rem; color: var(--muted); line-height: 1.4;
     display: -webkit-box; -webkit-line-clamp: 4; -webkit-box-orient: vertical; overflow: hidden;
@@ -75,13 +81,14 @@
   <div class="sub" id="sub">Chargement…</div>
 </header>
 <div class="filters" id="filters"></div>
+<div class="filters" id="plats"></div>
 <div class="month-row" id="months"></div>
 <main><div class="grid" id="grid"></div><div class="empty" id="empty" hidden>Aucune sortie pour ce filtre.</div></main>
 <footer>Données : TMDb · TVMaze · AniList · Jikan — mise à jour automatique par veille_sorties.py</footer>
 
 <script>
 let DATA = { items: [] };
-let catFilter = "Toutes", monthFilter = "Tous";
+let catFilter = "Toutes", monthFilter = "Tous", platFilter = "Toutes";
 
 async function boot() {
   try {
@@ -106,6 +113,17 @@ async function boot() {
     fEl.appendChild(b);
   });
 
+  // Filtres plateformes
+  const plats = ["Toutes", ...new Set(items.map(i => i.plateforme || "Plateforme à confirmer"))];
+  const pEl = document.getElementById("plats");
+  plats.forEach(p => {
+    const b = document.createElement("button");
+    b.className = "chip" + (p === platFilter ? " active" : "");
+    b.textContent = p === "Toutes" ? "📺 Toutes plateformes" : "📺 " + p;
+    b.onclick = () => { platFilter = p; render(); setActive(pEl, b); };
+    pEl.appendChild(b);
+  });
+
   // Filtres mois
   const months = ["Tous", ...new Set(items.map(i => i.mois).filter(Boolean))].sort();
   const mEl = document.getElementById("months");
@@ -128,7 +146,8 @@ function setActive(row, btn) {
 function render() {
   const items = (DATA.items || []).filter(i =>
     (catFilter === "Toutes" || i.categorie_label === catFilter) &&
-    (monthFilter === "Tous" || i.mois === monthFilter)
+    (monthFilter === "Tous" || i.mois === monthFilter) &&
+    (platFilter === "Toutes" || (i.plateforme || "Plateforme à confirmer") === platFilter)
   );
   const grid = document.getElementById("grid");
   grid.innerHTML = "";
@@ -165,6 +184,7 @@ function render() {
       <div class="cat">${it.categorie_label || ""}</div>
       <div class="title">${it.titre || ""}</div>
       <div class="meta">${it.date_sortie || "?"} · ${it.plateforme_ou_format || ""}${it.genre_fr ? " · " + it.genre_fr : ""}</div>
+      ${it.plateforme ? `<span class="badge${it.plateforme === "Plateforme à confirmer" ? " plat-none" : ""}">📺 ${it.plateforme}</span>` : ""}
       ${it.resume_fr ? `<div class="resume">${it.resume_fr}</div><button class="toggle" onclick="this.previousElementSibling.classList.toggle('collapsed');this.parentElement.querySelector('.card');const c=this.previousElementSibling;c.style.webkitLineClamp=c.style.webkitLineClamp==='unset'?'4':'unset';">voir plus / moins</button>` : ""}
       <div class="links">
         ${it.trailer_url ? `<a class="yt" href="${it.trailer_url}" target="_blank" rel="noopener">▶ Bande-annonce</a>` : ""}
