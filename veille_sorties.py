@@ -289,6 +289,7 @@ def plateformes(api_key, item):
     media = item["media_type"]
     tmdb_id = item["tmdb_id"]
     noms = []
+    logos = {}
 
     def add(ns):
         for n in ns:
@@ -303,10 +304,12 @@ def plateformes(api_key, item):
             path = (f"/movie/{tmdb_id}/watch/providers" if media == "movie"
                      else f"/tv/{tmdb_id}/watch/providers")
             data = tmdb_get(api_key, path, {"region": region})
-            rp = (data.get("results") or {}).get(region) or {}
+            rp = ((data or {}).get("results") or {}).get(region) or {}
             for cle in ("flatrate", "rent", "buy", "free"):
                 for p in rp.get(cle) or []:
                     add([p.get("provider_name")])
+                    if p.get("logo_path") and p.get("provider_name"):
+                        logos[p["provider_name"]] = p["logo_path"]
         # Séries TMDb : si toujours vide, réseau d'origine via /tv/{id}
         if not noms and media == "tv":
             data = tmdb_get(api_key, f"/tv/{tmdb_id}", {})
@@ -343,6 +346,7 @@ def plateformes(api_key, item):
             noms = ["Diffusion TV / Streaming Japon"]
     if not noms:
         noms = ["Plateforme à confirmer"]
+    item["provider_logos"] = logos
     return noms
 
 
@@ -351,6 +355,7 @@ def enrichir(api_key, item):
     item["resume_fr"] = resume_fr(api_key, item)
     item["trailer"] = lien_trailer(api_key, item)
     item["plateformes"] = plateformes(api_key, item)
+    item.setdefault("provider_logos", {})
     # Plateforme principale (badge site + ligne Telegram)
     item["plateforme"] = item["plateformes"][0] if item["plateformes"] else "Plateforme à confirmer"
     return item
@@ -752,6 +757,11 @@ def collecter(api_key, cat, d1, d2, max_items, max_series):
                 if _norm(it["titre"]) not in vus:
                     items.append(it)
                     vus.add(_norm(it["titre"]))
+            # Animes complémentaires : plateformes via AniList/Jikan (ne passent pas par enrichir)
+            for it in items:
+                if it.get("source") == "anilist" and not it.get("plateformes"):
+                    it["plateformes"] = plateformes(api_key, it)
+                    it["plateforme"] = it["plateformes"][0] if it["plateformes"] else "Plateforme à confirmer"
     # dédup interne (même id + même type) + filtre sur la date de première sortie
     vus = set()
     uniq = []
@@ -934,6 +944,8 @@ def mode_site(api_key, mois, max_items, max_series):
                 "trailer_url": it.get("trailer") or "",
                 "poster_url": poster,
                 "type_sortie": TYPE_LABELS.get(it["type_sortie"], it["type_sortie"]),
+                "provider_logos": it.get("provider_logos") or {},
+                "cle": f"{it['tmdb_id']}|{it['type_sortie']}",
             })
 
     data = {
