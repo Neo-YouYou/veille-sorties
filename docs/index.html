@@ -21,17 +21,23 @@
   h1 { font-size: 1.15rem; letter-spacing: .3px; }
   h1 span { color: var(--accent); }
   .sub { color: var(--muted); font-size: .75rem; margin-top: 2px; }
-  .filters { display: flex; gap: 8px; overflow-x: auto; padding: 10px 14px; scrollbar-width: none; }
+  .filters { display: flex; gap: 8px; overflow-x: auto; padding: 8px 14px 0; scrollbar-width: none; }
   .filters::-webkit-scrollbar { display: none; }
   .chip {
     flex: 0 0 auto; padding: 8px 14px; border-radius: 999px; font-size: .8rem;
     background: var(--card); color: var(--text); border: 1px solid var(--line);
     cursor: pointer; user-select: none; white-space: nowrap;
+    display: inline-flex; align-items: center; gap: 6px;
   }
   .chip.active { background: var(--accent); color: #14100a; border-color: var(--accent); font-weight: 600; }
-  .month-row { display: flex; gap: 8px; overflow-x: auto; padding: 0 14px 10px; scrollbar-width: none; }
+  .count {
+    font-size: .65rem; background: var(--card2); border: 1px solid var(--line);
+    border-radius: 999px; padding: 1px 7px; color: var(--muted);
+  }
+  .chip.active .count { background: rgba(0,0,0,.15); border-color: rgba(0,0,0,.2); color: #14100a; }
+  .month-row { display: flex; gap: 8px; overflow-x: auto; padding: 8px 14px 0; scrollbar-width: none; }
   .month-row::-webkit-scrollbar { display: none; }
-  main { padding: 4px 14px 40px; }
+  main { padding: 10px 14px 40px; }
   .grid {
     display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr));
     gap: 12px;
@@ -56,14 +62,28 @@
   .badge {
     font-size: .68rem; color: var(--text); background: var(--card2);
     border: 1px solid var(--line); border-radius: 6px; padding: 2px 8px;
-    display: inline-block; align-self: flex-start; line-height: 1.4;
+    display: inline-flex; align-items: center; gap: 5px; align-self: flex-start; line-height: 1.4;
+    max-width: 100%;
   }
   .badge.plat-none { color: var(--muted); font-style: italic; }
+  .pl {
+    display: inline-flex; align-items: center; justify-content: center;
+    width: 18px; height: 18px; border-radius: 4px; font-size: .6rem; font-weight: 700;
+    flex: 0 0 auto; line-height: 1;
+  }
+  .pl-img { width: 18px; height: 18px; border-radius: 4px; object-fit: contain; background: #fff; flex: 0 0 auto; }
   .resume {
     font-size: .72rem; color: var(--muted); line-height: 1.4;
     display: -webkit-box; -webkit-line-clamp: 4; -webkit-box-orient: vertical; overflow: hidden;
   }
   .card.open .resume { -webkit-line-clamp: unset; }
+  .actions { display: flex; gap: 6px; margin-top: auto; }
+  .btn {
+    flex: 1; font-size: .7rem; padding: 7px 4px; border-radius: 8px; cursor: pointer;
+    background: var(--card2); color: var(--text); border: 1px solid var(--line);
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  }
+  .btn.on { border-color: var(--accent); color: var(--accent); }
   .links { display: flex; gap: 8px; margin-top: auto; }
   .links a {
     flex: 1; text-align: center; font-size: .72rem; padding: 7px 0; border-radius: 8px;
@@ -80,15 +100,75 @@
   <h1>🎬 Veille des <span>sorties</span></h1>
   <div class="sub" id="sub">Chargement…</div>
 </header>
+<div class="filters" id="views">
+  <button class="chip active" data-v="toutes">🎬 Tout</button>
+  <button class="chip" data-v="avoir">⭐ À voir <span class="count" id="cnt-a">0</span></button>
+  <button class="chip" data-v="ignores">🙈 Ignorés <span class="count" id="cnt-i">0</span></button>
+</div>
 <div class="filters" id="filters"></div>
 <div class="filters" id="plats"></div>
 <div class="month-row" id="months"></div>
+<div class="filters" id="tools">
+  <button class="chip" onclick="exportChoices()">💾 Exporter</button>
+  <label class="chip" for="file-in">📥 Importer</label>
+  <input type="file" id="file-in" accept=".json,application/json" hidden>
+</div>
 <main><div class="grid" id="grid"></div><div class="empty" id="empty" hidden>Aucune sortie pour ce filtre.</div></main>
 <footer>Données : TMDb · TVMaze · AniList · Jikan — mise à jour automatique par veille_sorties.py</footer>
 
 <script>
 let DATA = { items: [] };
-let catFilter = "Toutes", monthFilter = "Tous", platFilter = "Toutes";
+let catFilter = "Toutes", monthFilter = "Tous", platFilter = "Toutes", view = "toutes";
+const LS_AVOIR = "veille_sorties_avoir", LS_IGNORES = "veille_sorties_ignores";
+
+function lsGet(k) { try { return JSON.parse(localStorage.getItem(k) || "[]"); } catch (e) { return []; } }
+function lsSet(k, v) { try { localStorage.setItem(k, JSON.stringify(v)); } catch (e) {} }
+const itemKey = it => it.cle || `${it.titre}|${it.categorie}|${it.date_sortie}`;
+
+// --- Mini-logos plateformes : monogrammes SVG/intégrés, repli sans dépendance externe ---
+const PLAT_RULES = [
+  [/netflix/i,               { bg: "#e50914", fg: "#fff", ch: "N" }],
+  [/prime video|amazon/i,    { bg: "#00a8e1", fg: "#fff", ch: "P" }],
+  [/disney/i,                { bg: "#0d2160", fg: "#fff", ch: "D+" }],
+  [/apple tv/i,              { bg: "#000000", fg: "#fff", ch: "TV+" }],
+  [/hbo|max/i,               { bg: "#5b2fd1", fg: "#fff", ch: "M" }],
+  [/paramount/i,             { bg: "#0064ff", fg: "#fff", ch: "P+" }],
+  [/canal/i,                 { bg: "#000000", fg: "#fff", ch: "C+" }],
+  [/crunchyroll/i,           { bg: "#f47521", fg: "#fff", ch: "CR" }],
+  [/\badn\b|anime digital/i, { bg: "#0072bc", fg: "#fff", ch: "ADN" }],
+  [/viki/i,                  { bg: "#27a6e0", fg: "#fff", ch: "V" }],
+  [/sfr/i,                   { bg: "#e60000", fg: "#fff", ch: "S" }],
+  [/bloodstream/i,           { bg: "#7c3aed", fg: "#fff", ch: "B" }],
+  [/fubotv/i,                { bg: "#002f6d", fg: "#fff", ch: "f" }],
+  [/free/i,                  { bg: "#e60000", fg: "#fff", ch: "F" }],
+];
+function platLogo(name) {
+  if (!name || name === "Plateforme à confirmer") return null;
+  const n = name.toLowerCase();
+  for (const [re, v] of PLAT_RULES) if (re.test(n)) return v;
+  return { bg: "#3a3f52", fg: "#e8eaf0", ch: "📺" };
+}
+function catIcon(label) {
+  const l = (label || "").toLowerCase();
+  if (l.includes("anime")) return "🎌";
+  if (l.includes("coréen") || l.includes("k-drama")) return "💜";
+  if (l.includes("film")) return l.includes("usa") ? "🎬" : "🇫🇷";
+  if (l.includes("série")) return l.includes("usa") ? "📺" : "🇫🇷";
+  return "🎬";
+}
+
+function badgeHtml(it) {
+  const p = it.plateforme;
+  if (!p) return "";
+  if (p === "Plateforme à confirmer") return `<span class="badge plat-none">📺 À confirmer</span>`;
+  const m = platLogo(p);
+  const logos = it.provider_logos || {};
+  const mono = `<span class="pl" style="background:${m.bg};color:${m.fg}">${m.ch}</span>`;
+  const logo = logos[p]
+    ? `<img class="pl-img" src="https://image.tmdb.org/t/p/w92${logos[p]}" alt="" onerror='this.outerHTML=${JSON.stringify(mono)}'>`
+    : mono;
+  return `<span class="badge" title="${p}">${logo}${p}</span>`;
+}
 
 async function boot() {
   try {
@@ -102,24 +182,29 @@ async function boot() {
   document.getElementById("sub").textContent =
     `${items.length} sorties — généré le ${(DATA.genere_le || "").slice(0, 16).replace("T", " ")}`;
 
-  // Filtres rubriques
+  // Filtres rubriques (avec icônes)
   const cats = ["Toutes", ...new Set(items.map(i => i.categorie_label).filter(Boolean))];
   const fEl = document.getElementById("filters");
   cats.forEach(c => {
     const b = document.createElement("button");
     b.className = "chip" + (c === catFilter ? " active" : "");
-    b.textContent = c;
+    b.textContent = c === "Toutes" ? "🎬 Toutes rubriques" : catIcon(c) + " " + c;
     b.onclick = () => { catFilter = c; render(); setActive(fEl, b); };
     fEl.appendChild(b);
   });
 
-  // Filtres plateformes
+  // Filtres plateformes (avec mini-logos)
   const plats = ["Toutes", ...new Set(items.map(i => i.plateforme || "Plateforme à confirmer"))];
   const pEl = document.getElementById("plats");
   plats.forEach(p => {
     const b = document.createElement("button");
     b.className = "chip" + (p === platFilter ? " active" : "");
-    b.textContent = p === "Toutes" ? "📺 Toutes plateformes" : "📺 " + p;
+    if (p === "Toutes") {
+      b.textContent = "📺 Toutes plateformes";
+    } else {
+      const m = platLogo(p);
+      b.innerHTML = `<span class="pl" style="background:${m.bg};color:${m.fg};width:14px;height:14px;font-size:.55rem">${m.ch}</span> ${p}`;
+    }
     b.onclick = () => { platFilter = p; render(); setActive(pEl, b); };
     pEl.appendChild(b);
   });
@@ -130,9 +215,41 @@ async function boot() {
   months.forEach(m => {
     const b = document.createElement("button");
     b.className = "chip" + (m === monthFilter ? " active" : "");
-    b.textContent = m === "Tous" ? "📅 Tous les mois" : m;
+    b.textContent = m === "Tous" ? "📅 Tous les mois" : "📅 " + m;
     b.onclick = () => { monthFilter = m; render(); setActive(mEl, b); };
     mEl.appendChild(b);
+  });
+
+  // Onglets vue : Tout / À voir / Ignorés
+  document.getElementById("views").addEventListener("click", e => {
+    const b = e.target.closest("button[data-v]");
+    if (!b) return;
+    view = b.dataset.v;
+    setActive(document.getElementById("views"), b);
+    render();
+  });
+
+  // Import des choix
+  document.getElementById("file-in").addEventListener("change", function () {
+    if (this.files && this.files[0]) importChoices(this.files[0]);
+    this.value = "";
+  });
+
+  // Boutons À voir / Ignorer (délégation d'événements)
+  document.getElementById("grid").addEventListener("click", e => {
+    const b = e.target.closest("button[data-act]");
+    if (!b) return;
+    const k = b.dataset.key;
+    let avoir = lsGet(LS_AVOIR), ignores = lsGet(LS_IGNORES);
+    if (b.dataset.act === "avoir") {
+      if (avoir.includes(k)) avoir = avoir.filter(x => x !== k);
+      else { avoir.push(k); ignores = ignores.filter(x => x !== k); }
+    } else {
+      if (ignores.includes(k)) ignores = ignores.filter(x => x !== k);
+      else { ignores.push(k); avoir = avoir.filter(x => x !== k); }
+    }
+    lsSet(LS_AVOIR, avoir); lsSet(LS_IGNORES, ignores);
+    render();
   });
 
   render();
@@ -144,16 +261,30 @@ function setActive(row, btn) {
 }
 
 function render() {
-  const items = (DATA.items || []).filter(i =>
+  const avoir = lsGet(LS_AVOIR), ignores = lsGet(LS_IGNORES);
+  document.getElementById("cnt-a").textContent = avoir.length;
+  document.getElementById("cnt-i").textContent = ignores.length;
+
+  let items = (DATA.items || []).filter(i =>
     (catFilter === "Toutes" || i.categorie_label === catFilter) &&
     (monthFilter === "Tous" || i.mois === monthFilter) &&
     (platFilter === "Toutes" || (i.plateforme || "Plateforme à confirmer") === platFilter)
   );
+  if (view === "toutes") items = items.filter(i => !ignores.includes(itemKey(i)));
+  else if (view === "avoir") items = items.filter(i => avoir.includes(itemKey(i)));
+  else items = items.filter(i => ignores.includes(itemKey(i)));
+
   const grid = document.getElementById("grid");
   grid.innerHTML = "";
-  document.getElementById("empty").hidden = items.length > 0;
+  const empty = document.getElementById("empty");
+  empty.hidden = items.length > 0;
+  empty.textContent = view === "avoir" ? "Aucun titre ⭐ À voir pour ce filtre."
+    : view === "ignores" ? "Aucun titre ignoré pour ce filtre."
+    : "Aucune sortie pour ce filtre.";
 
   for (const it of items) {
+    const k = itemKey(it);
+    const inA = avoir.includes(k), inI = ignores.includes(k);
     const card = document.createElement("div");
     card.className = "card";
 
@@ -164,7 +295,6 @@ function render() {
       img.src = it.poster_url;
       img.alt = it.titre;
       img.onerror = function () {
-        // Visuel de secours si l'image ne charge pas
         const fb = document.createElement("div");
         fb.className = "fallback";
         fb.textContent = (it.titre || "?").slice(0, 24);
@@ -181,17 +311,45 @@ function render() {
     const body = document.createElement("div");
     body.className = "body";
     body.innerHTML = `
-      <div class="cat">${it.categorie_label || ""}</div>
+      <div class="cat">${catIcon(it.categorie_label)} ${it.categorie_label || ""}</div>
       <div class="title">${it.titre || ""}</div>
-      <div class="meta">${it.date_sortie || "?"} · ${it.plateforme_ou_format || ""}${it.genre_fr ? " · " + it.genre_fr : ""}</div>
-      ${it.plateforme ? `<span class="badge${it.plateforme === "Plateforme à confirmer" ? " plat-none" : ""}">📺 ${it.plateforme}</span>` : ""}
-      ${it.resume_fr ? `<div class="resume">${it.resume_fr}</div><button class="toggle" onclick="this.previousElementSibling.classList.toggle('collapsed');this.parentElement.querySelector('.card');const c=this.previousElementSibling;c.style.webkitLineClamp=c.style.webkitLineClamp==='unset'?'4':'unset';">voir plus / moins</button>` : ""}
-      <div class="links">
-        ${it.trailer_url ? `<a class="yt" href="${it.trailer_url}" target="_blank" rel="noopener">▶ Bande-annonce</a>` : ""}
-      </div>`;
+      <div class="meta">📅 ${it.date_sortie || "?"}${it.genre_fr ? " · 🏷️ " + it.genre_fr : ""}</div>
+      ${badgeHtml(it)}
+      ${it.resume_fr ? `<div class="resume">${it.resume_fr}</div><button class="toggle" onclick="const c=this.previousElementSibling;c.style.webkitLineClamp=c.style.webkitLineClamp==='unset'?'4':'unset';">voir plus / moins</button>` : ""}
+      <div class="actions">
+        <button class="btn${inA ? " on" : ""}" data-act="avoir" data-key="${k}">${inA ? "⭐ ✓ À voir" : "⭐ À voir"}</button>
+        <button class="btn${inI ? " on" : ""}" data-act="ignorer" data-key="${k}">${inI ? "↩️ Restaurer" : "🙈 Ignorer"}</button>
+      </div>
+      ${it.trailer_url ? `<div class="links"><a class="yt" href="${it.trailer_url}" target="_blank" rel="noopener">▶️ Bande-annonce</a></div>` : ""}`;
     card.appendChild(body);
     grid.appendChild(card);
   }
+}
+
+function exportChoices() {
+  const data = { avoir: lsGet(LS_AVOIR), ignores: lsGet(LS_IGNORES), exporte_le: new Date().toISOString() };
+  const blob = new Blob([JSON.stringify(data, null, 2)], { type: "application/json" });
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(blob);
+  a.download = "veille-sorties-choix.json";
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+}
+
+function importChoices(file) {
+  const r = new FileReader();
+  r.onload = () => {
+    try {
+      const d = JSON.parse(r.result);
+      const a2 = Array.isArray(d.avoir) ? d.avoir : [];
+      const i2 = Array.isArray(d.ignores) ? d.ignores : [];
+      lsSet(LS_AVOIR, [...new Set([...lsGet(LS_AVOIR), ...a2])]);
+      lsSet(LS_IGNORES, [...new Set([...lsGet(LS_IGNORES), ...i2])]);
+      render();
+    } catch (e) { alert("Fichier JSON invalide"); }
+  };
+  r.readAsText(file);
 }
 
 boot();
