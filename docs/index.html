@@ -109,6 +109,11 @@
 <div class="filters" id="diffs"></div>
 <div class="filters" id="plats"></div>
 <div class="month-row" id="months"></div>
+<div class="filters" id="sorts">
+  <button class="chip active" data-s="date">📅 Tri : Date</button>
+  <button class="chip" data-s="pop">🔥 Tri : Popularité</button>
+  <button class="chip" data-s="rating">⭐ Tri : Note TMDb</button>
+</div>
 <div class="filters" id="tools">
   <button class="chip" onclick="exportChoices()">💾 Exporter</button>
   <label class="chip" for="file-in">📥 Importer</label>
@@ -119,7 +124,7 @@
 
 <script>
 let DATA = { items: [] };
-let catFilter = "Toutes", diffFilter = "Toutes", monthFilter = "Tous", platFilter = "Toutes", view = "toutes";
+let catFilter = "Toutes", diffFilter = "Toutes", monthFilter = "Tous", platFilter = "Toutes", view = "toutes", sortMode = "date";
 const LS_AVOIR = "veille_sorties_avoir", LS_IGNORES = "veille_sorties_ignores";
 
 function lsGet(k) { try { return JSON.parse(localStorage.getItem(k) || "[]"); } catch (e) { return []; } }
@@ -151,11 +156,33 @@ function platLogo(name) {
 }
 function catIcon(label) {
   const l = (label || "").toLowerCase();
+  if (l.includes("majeur")) return "🌟";
+  if (l.includes("indés")) return "🎞️";
   if (l.includes("anime")) return "🎌";
   if (l.includes("coréen") || l.includes("k-drama")) return "💜";
   if (l.includes("film")) return l.includes("usa") ? "🎬" : "🇫🇷";
   if (l.includes("série")) return l.includes("usa") ? "📺" : "🇫🇷";
   return "🎬";
+}
+
+function ratingHtml(it) {
+  const vc = Number(it.vote_count || 0);
+  const va = it.vote_average;
+  if (vc <= 0 || va == null) return `<div class="meta">⭐ Pas encore noté</div>`;
+  const noteStr = Number(va).toFixed(1).replace(".", ",");
+  const votesStr = vc.toLocaleString("fr-FR");
+  const lowNote = vc < 10 ? ` <span style="color:#e5a93d">(peu de votes)</span>` : "";
+  return `<div class="meta">⭐ ${noteStr}/10 (${votesStr} vote${vc > 1 ? "s" : ""})${lowNote}</div>`;
+}
+
+function tierBadgeHtml(it) {
+  if (it.categorie === "film_us_majeur" || (it.categorie_label || "").includes("Majeurs")) {
+    return `<span class="badge" style="border-color:#e5a93d;color:#e5a93d">🌟 Films majeurs</span>`;
+  }
+  if (it.categorie === "film_us" || (it.categorie_label || "").includes("Indés")) {
+    return `<span class="badge">🎞️ Indés &amp; autres</span>`;
+  }
+  return "";
 }
 
 function itemDiffBadge(it) {
@@ -169,15 +196,15 @@ function itemDiffBadge(it) {
 function badgeHtml(it) {
   const diff = `<span class="badge">${itemDiffBadge(it)}</span>`;
   const p = it.plateforme;
-  if (!p) return diff;
-  if (p === "Plateforme à confirmer") return `${diff} <span class="badge plat-none">📺 À confirmer</span>`;
+  if (!p) return `${tierBadgeHtml(it)} ${diff}`;
+  if (p === "Plateforme à confirmer") return `${tierBadgeHtml(it)} ${diff} <span class="badge plat-none">📺 À confirmer</span>`;
   const m = platLogo(p);
   const logos = it.provider_logos || {};
   const mono = `<span class="pl" style="background:${m.bg};color:${m.fg}">${m.ch}</span>`;
   const logo = logos[p]
     ? `<img class="pl-img" src="https://image.tmdb.org/t/p/w92${logos[p]}" alt="" onerror='this.outerHTML=${JSON.stringify(mono)}'>`
     : mono;
-  return `${diff} <span class="badge" title="${p}">${logo}${p}</span>`;
+  return `${tierBadgeHtml(it)} ${diff} <span class="badge" title="${p}">${logo}${p}</span>`;
 }
 
 async function boot() {
@@ -252,6 +279,15 @@ async function boot() {
     render();
   });
 
+  // Tri : Date / Popularité / Note TMDb
+  document.getElementById("sorts").addEventListener("click", e => {
+    const b = e.target.closest("button[data-s]");
+    if (!b) return;
+    sortMode = b.dataset.s;
+    setActive(document.getElementById("sorts"), b);
+    render();
+  });
+
   // Import des choix
   document.getElementById("file-in").addEventListener("change", function () {
     if (this.files && this.files[0]) importChoices(this.files[0]);
@@ -298,6 +334,19 @@ function render() {
   else if (view === "avoir") items = items.filter(i => avoir.includes(itemKey(i)));
   else items = items.filter(i => ignores.includes(itemKey(i)));
 
+  if (sortMode === "pop") {
+    items = [...items].sort((a, b) => Number(b.popularity || 0) - Number(a.popularity || 0));
+  } else if (sortMode === "rating") {
+    items = [...items].sort((a, b) => {
+      const va = (Number(a.vote_count || 0) > 0 && a.vote_average != null) ? Number(a.vote_average) : -1;
+      const vb = (Number(b.vote_count || 0) > 0 && b.vote_average != null) ? Number(b.vote_average) : -1;
+      if (vb !== va) return vb - va;
+      return Number(b.vote_count || 0) - Number(a.vote_count || 0);
+    });
+  } else {
+    items = [...items].sort((a, b) => (a.date_sortie || "").localeCompare(b.date_sortie || ""));
+  }
+
   const grid = document.getElementById("grid");
   grid.innerHTML = "";
   const empty = document.getElementById("empty");
@@ -338,6 +387,7 @@ function render() {
       <div class="cat">${catIcon(it.categorie_label)} ${it.categorie_label || ""}</div>
       <div class="title">${it.titre || ""}</div>
       <div class="meta">📅 ${it.date_sortie || "?"}${it.ex_cinema && it.date_cinema ? " · 🎬 ex-cinéma " + it.date_cinema : ""}${it.genre_fr ? " · 🏷️ " + it.genre_fr : ""}</div>
+      ${ratingHtml(it)}
       ${badgeHtml(it)}
       ${it.resume_fr ? `<div class="resume">${it.resume_fr}</div><button class="toggle" onclick="const c=this.previousElementSibling;c.style.webkitLineClamp=c.style.webkitLineClamp==='unset'?'4':'unset';">voir plus / moins</button>` : ""}
       <div class="actions">

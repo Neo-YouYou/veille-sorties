@@ -37,7 +37,8 @@ SLEEP = 0.25  # pause entre appels API (politesse / rate limit)
 
 # Catégories internes -> (libellé, pays plateformes, langue originale, genre)
 CATEGORIES = {
-    "film_us":         {"label": "Films USA",                  "pays": ["US"],       "lang": None, "genre": None, "media": "movie"},
+    "film_us_majeur":  {"label": "Films USA — Majeurs",        "pays": ["US"],       "lang": None, "genre": None, "media": "movie"},
+    "film_us":         {"label": "Films USA — Indés & autres", "pays": ["US"],       "lang": None, "genre": None, "media": "movie"},
     "film_fr":         {"label": "Films France",               "pays": ["FR"],       "lang": None, "genre": None, "media": "movie"},
     "film_coreen":     {"label": "Films coréens",              "pays": ["KR"],       "lang": "ko", "genre": None, "media": "movie"},
     "serie_us":        {"label": "Séries USA",                 "pays": ["US"],       "lang": None, "genre": None, "media": "tv"},
@@ -112,9 +113,12 @@ def load_api_key():
     )
 
 
+API_STATS = {"tmdb_calls": 0, "tmdb_429": 0, "tmdb_errors": 0}
+_RUN_CACHE = {"release_dates": {}, "enrich": {}}
+
+
 def tmdb_get(api_key, path, params=None):
-    """Appel GET à l'API TMDb v3. Renvoie le dict JSON ou None en cas d'erreur.
-    Si api_key est un JWT (v4 read access token), auth en Bearer ; sinon v3."""
+    """Appel GET à l'API TMDb v3 avec gestion HTTP 429 et comptage d'appels."""
     q = dict(params or {})
     headers = {"User-Agent": USER_AGENT, "Accept": "application/json"}
     if api_key.startswith("eyJ") and api_key.count(".") == 2:
@@ -122,20 +126,30 @@ def tmdb_get(api_key, path, params=None):
     else:
         q["api_key"] = api_key
     url = f"{API_BASE}{path}?{urllib.parse.urlencode(q)}"
-    req = urllib.request.Request(url, headers=headers)
-    try:
-        with urllib.request.urlopen(req, timeout=30) as resp:
-            return json.loads(resp.read().decode("utf-8"))
-    except urllib.error.HTTPError as e:
-        if e.code == 404:
+    for attempt in range(1, 4):
+        API_STATS["tmdb_calls"] += 1
+        req = urllib.request.Request(url, headers=headers)
+        try:
+            with urllib.request.urlopen(req, timeout=30) as resp:
+                return json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as e:
+            if e.code == 404:
+                return None
+            if e.code == 429:
+                API_STATS["tmdb_429"] += 1
+                wait_s = float(e.headers.get("Retry-After") or (1.5 * attempt))
+                time.sleep(min(wait_s, 10.0))
+                continue
+            API_STATS["tmdb_errors"] += 1
+            sys.stderr.write(f"[TMDb] HTTP {e.code} sur {path} : {e.reason}\n")
             return None
-        sys.stderr.write(f"[TMDb] HTTP {e.code} sur {path} : {e.reason}\n")
-        return None
-    except Exception as e:  # réseau, timeout, JSON invalide...
-        sys.stderr.write(f"[TMDb] Erreur sur {path} : {e}\n")
-        return None
-    finally:
-        time.sleep(SLEEP)
+        except Exception as e:  # réseau, timeout, JSON invalide...
+            API_STATS["tmdb_errors"] += 1
+            sys.stderr.write(f"[TMDb] Erreur sur {path} : {e}\n")
+            return None
+        finally:
+            time.sleep(SLEEP)
+    return None
 
 
 def init_db():
@@ -363,13 +377,29 @@ def plateformes(api_key, item):
 
 
 def enrichir(api_key, item):
-    """Ajoute resume_fr, trailer, plateformes à un item brut."""
+    """Ajoute resume_fr, trailer, plateformes à un item brut (avec cache par média)."""
+    cache_key = (item.get("media_type"), item.get("tmdb_id"), tuple(item.get("pays_plateformes") or ()))
+    cached = _RUN_CACHE["enrich"].get(cache_key)
+    if cached is not None:
+        item["resume_fr"] = cached["resume_fr"]
+        item["trailer"] = cached["trailer"]
+        item["plateformes"] = list(cached["plateformes"])
+        item["provider_logos"] = dict(cached["provider_logos"])
+        item["plateforme"] = cached["plateforme"]
+        return item
     item["resume_fr"] = resume_fr(api_key, item)
     item["trailer"] = lien_trailer(api_key, item)
     item["plateformes"] = plateformes(api_key, item)
     item.setdefault("provider_logos", {})
     # Plateforme principale (badge site + ligne Telegram)
     item["plateforme"] = item["plateformes"][0] if item["plateformes"] else "Plateforme à confirmer"
+    _RUN_CACHE["enrich"][cache_key] = {
+        "resume_fr": item["resume_fr"],
+        "trailer": item["trailer"],
+        "plateformes": list(item["plateformes"]),
+        "provider_logos": dict(item["provider_logos"]),
+        "plateforme": item["plateforme"],
+    }
     return item
 
 
@@ -553,16 +583,19 @@ def anilist_animes(d1, d2):
 # Découverte TMDb
 # ---------------------------------------------------------------------------
 
-def _discover_movie_pages(api_key, cat, base_params, max_items):
-    """Interroge /discover/movie (2 pages max) et filtre les originaux KO/JA."""
+def _discover_movie_pages(api_key, cat, base_params, max_items, use_region=False):
+    """Interroge /discover/movie (pagination dynamique ceil(max_items/20)) et filtre KO/JA."""
     cfg = CATEGORIES[cat]
     params = dict(base_params)
-    if cfg["lang"]:
+    if cfg["lang"] and "with_original_language" not in params:
         params["with_original_language"] = cfg["lang"]
-    if cfg["pays"]:
+    if use_region and cfg["pays"]:
+        params["region"] = cfg["pays"][0]
+    elif cfg["pays"]:
         params["with_origin_country"] = "|".join(cfg["pays"])
+    max_pages = max(1, (max_items + 19) // 20)
     results = []
-    for page in (1, 2):
+    for page in range(1, max_pages + 1):
         params["page"] = page
         data = tmdb_get(api_key, "/discover/movie", params)
         if not data:
@@ -571,9 +604,16 @@ def _discover_movie_pages(api_key, cat, base_params, max_items):
         if page >= data.get("total_pages", 1) or len(results) >= max_items:
             break
     results = results[:max_items]
-    if cat in ("film_us", "film_fr"):
+    if cat in ("film_us", "film_us_majeur", "film_fr"):
         results = [r for r in results if (r.get("original_language") or "") not in ("ko", "ja")]
     return results
+
+
+def _get_movie_release_dates(api_key, mid):
+    """Récupère /movie/{id}/release_dates avec cache par exécution."""
+    if mid not in _RUN_CACHE["release_dates"]:
+        _RUN_CACHE["release_dates"][mid] = tmdb_get(api_key, f"/movie/{mid}/release_dates")
+    return _RUN_CACHE["release_dates"][mid]
 
 
 def analyser_release_dates(det, d1_iso, d2_iso, fallback_release_date=None):
@@ -628,40 +668,77 @@ def analyser_release_dates(det, d1_iso, d2_iso, fallback_release_date=None):
     }
 
 
-def discover_films(api_key, cat, d1, d2, max_items):
+def discover_films(api_key, cat, d1, d2, max_items, exclude_keys=None):
     """Films : sorties cinéma (3), Digital/VOD (4) et Physique/Blu-ray (5)."""
     cfg = CATEGORIES[cat]
     d1_iso, d2_iso = d1.isoformat(), d2.isoformat()
+    exclude_keys = exclude_keys or set()
 
-    # Passe 1 : sorties premières dans [d1, d2]
-    pass1 = _discover_movie_pages(api_key, cat, {
-        "include_adult": "false",
-        "sort_by": "primary_release_date.asc",
-        "primary_release_date.gte": d1_iso,
-        "primary_release_date.lte": d2_iso,
-        "language": "fr-FR",
-    }, max_items)
-
-    # Passe 2 : sorties VOD (4) et Blu-ray (5) dans [d1, d2], y compris films cinéma plus anciens
-    pass2 = _discover_movie_pages(api_key, cat, {
-        "include_adult": "false",
-        "sort_by": "release_date.asc",
-        "release_date.gte": d1_iso,
-        "release_date.lte": d2_iso,
-        "with_release_type": "4|5",
-        "language": "fr-FR",
-    }, max_items)
+    if cat == "film_us_majeur":
+        pass1 = _discover_movie_pages(api_key, cat, {
+            "include_adult": "false", "sort_by": "popularity.desc",
+            "primary_release_date.gte": d1_iso, "primary_release_date.lte": d2_iso,
+            "language": "fr-FR",
+        }, min(max_items, 60))
+        # Complément ciblé coproductions anglophones distribuées aux USA
+        pass1_coprod = _discover_movie_pages(api_key, cat, {
+            "include_adult": "false", "sort_by": "popularity.desc",
+            "primary_release_date.gte": d1_iso, "primary_release_date.lte": d2_iso,
+            "with_original_language": "en", "language": "fr-FR",
+        }, 20, use_region=True)
+        pass1 = pass1 + pass1_coprod
+        pass2 = _discover_movie_pages(api_key, cat, {
+            "include_adult": "false", "sort_by": "popularity.desc",
+            "release_date.gte": d1_iso, "release_date.lte": d2_iso,
+            "with_release_type": "4|5", "language": "fr-FR",
+        }, 40)
+        cap_items = min(max_items, 60)
+    elif cat == "film_us":
+        limit_other = min(max_items, 30)
+        pass1 = _discover_movie_pages(api_key, cat, {
+            "include_adult": "false", "sort_by": "primary_release_date.asc",
+            "primary_release_date.gte": d1_iso, "primary_release_date.lte": d2_iso,
+            "language": "fr-FR",
+        }, limit_other)
+        pass2 = _discover_movie_pages(api_key, cat, {
+            "include_adult": "false", "sort_by": "release_date.asc",
+            "release_date.gte": d1_iso, "release_date.lte": d2_iso,
+            "with_release_type": "4|5", "language": "fr-FR",
+        }, limit_other)
+        cap_items = limit_other
+    else:
+        pass1 = _discover_movie_pages(api_key, cat, {
+            "include_adult": "false", "sort_by": "popularity.desc",
+            "primary_release_date.gte": d1_iso, "primary_release_date.lte": d2_iso,
+            "language": "fr-FR",
+        }, max_items)
+        pass2 = _discover_movie_pages(api_key, cat, {
+            "include_adult": "false", "sort_by": "popularity.desc",
+            "release_date.gte": d1_iso, "release_date.lte": d2_iso,
+            "with_release_type": "4|5", "language": "fr-FR",
+        }, max_items)
+        cap_items = max_items
 
     by_id = {}
     pass1_ids = set()
     for r in pass1:
-        by_id[r["id"]] = r
+        by_id.setdefault(r["id"], r)
         pass1_ids.add(r["id"])
     for r in pass2:
         by_id.setdefault(r["id"], r)
 
+    candidates = list(by_id.values())
+    if cat == "film_us_majeur":
+        candidates.sort(key=lambda r: float(r.get("popularity") or 0.0), reverse=True)
+
     items = []
-    for mid, r in by_id.items():
+    for r in candidates:
+        if len(items) >= cap_items:
+            break
+        mid = r["id"]
+        vcount = int(r.get("vote_count") or 0)
+        vavg = round(float(r["vote_average"]), 1) if (vcount > 0 and r.get("vote_average") is not None) else None
+        pop = round(float(r.get("popularity") or 0.0), 1)
         base = {
             "tmdb_id": mid, "media_type": "movie", "categorie": cat,
             "pays": ",".join(cfg["pays"]), "pays_plateformes": cfg["pays"],
@@ -673,34 +750,37 @@ def discover_films(api_key, cat, d1, d2, max_items):
                                     "media_type": "movie"}),
             "overview": r.get("overview"),
             "poster_path": r.get("poster_path"),
+            "vote_average": vavg,
+            "vote_count": vcount,
+            "popularity": pop,
         }
         # Mapping TMDb officiel : 3 = Cinéma, 4 = Digital/VOD, 5 = Physique/Blu-ray
-        det = tmdb_get(api_key, f"/movie/{mid}/release_dates")
+        det = _get_movie_release_dates(api_key, mid)
         info = analyser_release_dates(det, d1_iso, d2_iso, fallback_release_date=r.get("release_date"))
         base["date_us"] = info["date_us"]
         base["date_fr"] = info["date_fr"]
         base["date_cinema"] = info["date_cinema"]
 
-        emitted = False
+        pending = []
         if info["vod_win"]:
-            it = dict(base, type_sortie="vod", date_sortie=info["vod_win"],
-                      ex_cinema=bool(info["date_cinema"] and info["date_cinema"] < d1_iso))
-            items.append(enrichir(api_key, it))
-            emitted = True
+            pending.append(dict(base, type_sortie="vod", date_sortie=info["vod_win"],
+                                ex_cinema=bool(info["date_cinema"] and info["date_cinema"] < d1_iso)))
         if info["bluray_win"]:
-            it = dict(base, type_sortie="bluray", date_sortie=info["bluray_win"],
-                      ex_cinema=bool(info["date_cinema"] and info["date_cinema"] < d1_iso))
-            items.append(enrichir(api_key, it))
-            emitted = True
+            pending.append(dict(base, type_sortie="bluray", date_sortie=info["bluray_win"],
+                                ex_cinema=bool(info["date_cinema"] and info["date_cinema"] < d1_iso)))
         if info["cinema_win"]:
-            it = dict(base, type_sortie="cinema", date_sortie=info["cinema_win"], ex_cinema=False)
-            items.append(enrichir(api_key, it))
-            emitted = True
-        if not emitted and mid in pass1_ids:
+            pending.append(dict(base, type_sortie="cinema", date_sortie=info["cinema_win"], ex_cinema=False))
+        if not pending and mid in pass1_ids:
             rd = r.get("release_date") or ""
             if not rd or (d1_iso <= rd <= d2_iso):
-                it = dict(base, type_sortie="cinema", ex_cinema=False)
-                items.append(enrichir(api_key, it))
+                pending.append(dict(base, type_sortie="cinema", ex_cinema=False))
+
+        for it in pending:
+            if len(items) >= cap_items:
+                break
+            if (mid, it["type_sortie"]) in exclude_keys:
+                continue
+            items.append(enrichir(api_key, it))
     return items
 
 
@@ -793,7 +873,7 @@ def dates_pays(api_key, it, d1, d2):
     """
     res = {"US": None, "FR": None}
     try:
-        det = tmdb_get(api_key, f"/movie/{it['tmdb_id']}/release_dates")
+        det = _get_movie_release_dates(api_key, it["tmdb_id"])
     except Exception as e:
         print(f"[dates] Erreur sur {it['tmdb_id']} : {e}", file=sys.stderr)
         return res
@@ -814,7 +894,7 @@ def dates_pays(api_key, it, d1, d2):
     return res
 
 
-def collecter(api_key, cat, d1, d2, max_items, max_series):
+def collecter(api_key, cat, d1, d2, max_items, max_series, exclude_keys=None):
     """Toutes les sorties d'une catégorie sur [d1, d2].
 
     Pour les films, inclut les sorties cinéma (3) dans [d1, d2] ainsi que les
@@ -824,7 +904,7 @@ def collecter(api_key, cat, d1, d2, max_items, max_series):
     media = CATEGORIES[cat]["media"]
     items = []
     if media == "movie":
-        items = discover_films(api_key, cat, d1, d2, max_items)
+        items = discover_films(api_key, cat, d1, d2, max_items, exclude_keys=exclude_keys)
     else:
         items = discover_series_nouvelles(api_key, cat, d1, d2, max_series)
         items += discover_series_saisons(api_key, cat, d1, d2, max_series)
@@ -906,8 +986,11 @@ def mode_bulletin(api_key, mois, max_items, max_series):
     conn.close()
     print(f"BULLETIN DES SORTIES — {mois} ({d1.isoformat()} → {d2.isoformat()})")
     print("=" * 60)
+    seen_us = set()
     for cat, cfg in CATEGORIES.items():
-        items = collecter(api_key, cat, d1, d2, max_items, max_series)
+        items = collecter(api_key, cat, d1, d2, max_items, max_series, exclude_keys=seen_us if cat == "film_us" else None)
+        if cat == "film_us_majeur":
+            seen_us.update((it["tmdb_id"], it["type_sortie"]) for it in items)
         print(f"\n### {cfg['label']} ({len(items)})")
         if not items:
             print("  (aucune sortie détectée)")
@@ -922,8 +1005,12 @@ def mode_check(api_key, jours, max_items, max_series):
     d2 = d1 + timedelta(days=jours)
     conn = init_db()
     alertes = []
+    seen_us = set()
     for cat, cfg in CATEGORIES.items():
-        for it in collecter(api_key, cat, d1, d2, max_items, max_series):
+        items_cat = collecter(api_key, cat, d1, d2, max_items, max_series, exclude_keys=seen_us if cat == "film_us" else None)
+        if cat == "film_us_majeur":
+            seen_us.update((it["tmdb_id"], it["type_sortie"]) for it in items_cat)
+        for it in items_cat:
             if deja_envoye(conn, it["tmdb_id"], it["media_type"], it["type_sortie"]):
                 continue
             marquer_envoye(conn, it)
@@ -938,6 +1025,9 @@ def mode_check(api_key, jours, max_items, max_series):
                 "diffusion_badge": diffusion_badge(it["type_sortie"]),
                 "date_cinema": it.get("date_cinema"),
                 "ex_cinema": bool(it.get("ex_cinema")),
+                "vote_average": it.get("vote_average"),
+                "vote_count": int(it.get("vote_count") or 0),
+                "popularity": it.get("popularity") or 0.0,
                 "titre": it["titre"],
                 "genres": it.get("genres"),
                 "date_sortie": it["date_sortie"],
@@ -1022,8 +1112,12 @@ def mode_site(api_key, mois, max_items, max_series):
     garde = [it for it in anciens if (it.get("date_sortie") or "")[:7] != mois]
 
     items = []
+    seen_us = set()
     for cat, cfg in CATEGORIES.items():
-        for it in collecter(api_key, cat, d1, d2, max_items, max_series):
+        items_cat = collecter(api_key, cat, d1, d2, max_items, max_series, exclude_keys=seen_us if cat == "film_us" else None)
+        if cat == "film_us_majeur":
+            seen_us.update((it["tmdb_id"], it["type_sortie"]) for it in items_cat)
+        for it in items_cat:
             poster = it.get("poster_url") or ""
             if not poster and it.get("poster_path"):
                 poster = f"https://image.tmdb.org/t/p/w500{it['poster_path']}"
@@ -1043,6 +1137,9 @@ def mode_site(api_key, mois, max_items, max_series):
                 "diffusion_badge": diffusion_badge(it["type_sortie"]),
                 "date_cinema": it.get("date_cinema") or "",
                 "ex_cinema": bool(it.get("ex_cinema")),
+                "vote_average": it.get("vote_average"),
+                "vote_count": int(it.get("vote_count") or 0),
+                "popularity": it.get("popularity") or 0.0,
                 "provider_logos": it.get("provider_logos") or {},
                 "cle": f"{it['tmdb_id']}|{it['type_sortie']}",
             })
