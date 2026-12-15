@@ -106,6 +106,7 @@
   <button class="chip" data-v="ignores">🙈 Ignorés <span class="count" id="cnt-i">0</span></button>
 </div>
 <div class="filters" id="filters"></div>
+<div class="filters" id="diffs"></div>
 <div class="filters" id="plats"></div>
 <div class="month-row" id="months"></div>
 <div class="filters" id="tools">
@@ -118,7 +119,7 @@
 
 <script>
 let DATA = { items: [] };
-let catFilter = "Toutes", monthFilter = "Tous", platFilter = "Toutes", view = "toutes";
+let catFilter = "Toutes", diffFilter = "Toutes", monthFilter = "Tous", platFilter = "Toutes", view = "toutes";
 const LS_AVOIR = "veille_sorties_avoir", LS_IGNORES = "veille_sorties_ignores";
 
 function lsGet(k) { try { return JSON.parse(localStorage.getItem(k) || "[]"); } catch (e) { return []; } }
@@ -157,17 +158,26 @@ function catIcon(label) {
   return "🎬";
 }
 
+function itemDiffBadge(it) {
+  if (it.diffusion_badge) return it.diffusion_badge;
+  const ts = (it.type_sortie || "").toLowerCase();
+  if (ts.includes("cin")) return "🎬 Cinéma";
+  if (ts.includes("vod") || ts.includes("blu") || ts.includes("numérique") || ts.includes("physique")) return "💿 VOD / Blu-ray";
+  return "📺 Streaming";
+}
+
 function badgeHtml(it) {
+  const diff = `<span class="badge">${itemDiffBadge(it)}</span>`;
   const p = it.plateforme;
-  if (!p) return "";
-  if (p === "Plateforme à confirmer") return `<span class="badge plat-none">📺 À confirmer</span>`;
+  if (!p) return diff;
+  if (p === "Plateforme à confirmer") return `${diff} <span class="badge plat-none">📺 À confirmer</span>`;
   const m = platLogo(p);
   const logos = it.provider_logos || {};
   const mono = `<span class="pl" style="background:${m.bg};color:${m.fg}">${m.ch}</span>`;
   const logo = logos[p]
     ? `<img class="pl-img" src="https://image.tmdb.org/t/p/w92${logos[p]}" alt="" onerror='this.outerHTML=${JSON.stringify(mono)}'>`
     : mono;
-  return `<span class="badge" title="${p}">${logo}${p}</span>`;
+  return `${diff} <span class="badge" title="${p}">${logo}${p}</span>`;
 }
 
 async function boot() {
@@ -191,6 +201,17 @@ async function boot() {
     b.textContent = c === "Toutes" ? "🎬 Toutes rubriques" : catIcon(c) + " " + c;
     b.onclick = () => { catFilter = c; render(); setActive(fEl, b); };
     fEl.appendChild(b);
+  });
+
+  // Filtres diffusion (Cinéma / VOD & Blu-ray / Streaming)
+  const diffs = ["Toutes", "🎬 Cinéma", "💿 VOD / Blu-ray", "📺 Streaming"];
+  const dEl = document.getElementById("diffs");
+  diffs.forEach(d => {
+    const b = document.createElement("button");
+    b.className = "chip" + (d === diffFilter ? " active" : "");
+    b.textContent = d === "Toutes" ? "🌐 Toutes diffusions" : d;
+    b.onclick = () => { diffFilter = d; render(); setActive(dEl, b); };
+    dEl.appendChild(b);
   });
 
   // Filtres plateformes (avec mini-logos)
@@ -269,6 +290,7 @@ function render() {
 
   let items = (DATA.items || []).filter(i =>
     (catFilter === "Toutes" || i.categorie_label === catFilter) &&
+    (diffFilter === "Toutes" || itemDiffBadge(i) === diffFilter) &&
     (monthFilter === "Tous" || i.mois === monthFilter) &&
     (platFilter === "Toutes" || (i.plateforme || "Plateforme à confirmer") === platFilter)
   );
@@ -315,7 +337,7 @@ function render() {
     body.innerHTML = `
       <div class="cat">${catIcon(it.categorie_label)} ${it.categorie_label || ""}</div>
       <div class="title">${it.titre || ""}</div>
-      <div class="meta">📅 ${it.date_sortie || "?"}${it.genre_fr ? " · 🏷️ " + it.genre_fr : ""}</div>
+      <div class="meta">📅 ${it.date_sortie || "?"}${it.ex_cinema && it.date_cinema ? " · 🎬 ex-cinéma " + it.date_cinema : ""}${it.genre_fr ? " · 🏷️ " + it.genre_fr : ""}</div>
       ${badgeHtml(it)}
       ${it.resume_fr ? `<div class="resume">${it.resume_fr}</div><button class="toggle" onclick="const c=this.previousElementSibling;c.style.webkitLineClamp=c.style.webkitLineClamp==='unset'?'4':'unset';">voir plus / moins</button>` : ""}
       <div class="actions">

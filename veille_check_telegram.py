@@ -52,9 +52,11 @@ lines = [
     f"{len(alertes)} nouveauté(s)"
 ]
 for a in alertes[:20]:
+    ex = f" [ex-cinéma {a['date_cinema']}]" if a.get("ex_cinema") and a.get("date_cinema") else ""
+    badge = a.get("diffusion_badge") or a.get("type_sortie_label", "?")
     lines.append(
-        f"• {a.get('titre', '?')} — {a.get('date_sortie', '?')} "
-        f"({a.get('type_sortie_label', '?')}) — 📺 {a.get('plateforme', '?')} — {a.get('genres', '?')}"
+        f"• {a.get('titre', '?')} — {a.get('date_sortie', '?')}{ex} "
+        f"({badge} / {a.get('type_sortie_label', '?')}) — 📺 {a.get('plateforme', '?')} — {a.get('genres', '?')}"
     )
 if len(alertes) > 20:
     lines.append(f"… et {len(alertes) - 20} autres (voir bulletin complet)")

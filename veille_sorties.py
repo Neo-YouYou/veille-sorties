@@ -47,13 +47,23 @@ CATEGORIES = {
 }
 
 TYPE_LABELS = {
-    "streaming": "Streaming",
-    "vod": "VOD / numérique",
-    "bluray": "Blu-ray / physique",
-    "tv": "TV",
-    "nouvelle_serie": "Nouvelle série",
-    "nouvelle_saison": "Nouvelle saison",
+    "cinema": "🎬 Cinéma",
+    "vod": "💿 VOD / Digital",
+    "bluray": "💿 Blu-ray / Physique",
+    "streaming": "📺 Streaming",
+    "tv": "📺 TV",
+    "nouvelle_serie": "📺 Nouvelle série",
+    "nouvelle_saison": "📺 Nouvelle saison",
 }
+
+
+def diffusion_badge(type_sortie):
+    """Retourne le badge de diffusion unifié (Cinéma, VOD / Blu-ray, Streaming)."""
+    if type_sortie == "cinema":
+        return "🎬 Cinéma"
+    if type_sortie in ("vod", "bluray"):
+        return "💿 VOD / Blu-ray"
+    return "📺 Streaming"
 
 # Identifiants de genres TMDb (films et séries partagent le même référentiel)
 # -> libellés français. Les genres inconnus sont simplement ignorés.
@@ -150,10 +160,11 @@ def init_db():
         "CREATE UNIQUE INDEX IF NOT EXISTS idx_alertes_unique "
         "ON alertes_envoyees (tmdb_id, media_type, type_sortie)"
     )
-    try:
-        conn.execute("ALTER TABLE alertes_envoyees ADD COLUMN genre TEXT")
-    except sqlite3.OperationalError:
-        pass  # colonne déjà présente
+    for col in ("genre", "date_cinema"):
+        try:
+            conn.execute(f"ALTER TABLE alertes_envoyees ADD COLUMN {col} TEXT")
+        except sqlite3.OperationalError:
+            pass  # colonne déjà présente
     conn.commit()
     return conn
 
@@ -169,13 +180,14 @@ def deja_envoye(conn, tmdb_id, media_type, type_sortie):
 def marquer_envoye(conn, item):
     conn.execute(
         "INSERT OR IGNORE INTO alertes_envoyees "
-        "(tmdb_id, media_type, categorie, pays, type_sortie, titre, genre, date_sortie, date_envoi) "
-        "VALUES (?,?,?,?,?,?,?,?,?)",
+        "(tmdb_id, media_type, categorie, pays, type_sortie, titre, genre, date_sortie, date_envoi, date_cinema) "
+        "VALUES (?,?,?,?,?,?,?,?,?,?)",
         (
             item["tmdb_id"], item["media_type"], item["categorie"], item["pays"],
             item["type_sortie"], item["titre"], item.get("genres"),
             item["date_sortie"],
             datetime.now().isoformat(timespec="seconds"),
+            item.get("date_cinema"),
         ),
     )
     conn.commit()
@@ -541,18 +553,10 @@ def anilist_animes(d1, d2):
 # Découverte TMDb
 # ---------------------------------------------------------------------------
 
-def discover_films(api_key, cat, d1, d2, max_items):
-    """Films : sorties numériques (type 4) et physiques (type 5) via release_dates."""
+def _discover_movie_pages(api_key, cat, base_params, max_items):
+    """Interroge /discover/movie (2 pages max) et filtre les originaux KO/JA."""
     cfg = CATEGORIES[cat]
-    params = {
-        "include_adult": "false",
-        "sort_by": "primary_release_date.asc",
-        "primary_release_date.gte": d1.isoformat(),
-        "primary_release_date.lte": d2.isoformat(),
-        "with_watch_monetization_types": "flatrate|buy|rent",
-        "language": "fr-FR",
-        "page": 1,
-    }
+    params = dict(base_params)
     if cfg["lang"]:
         params["with_original_language"] = cfg["lang"]
     if cfg["pays"]:
@@ -567,15 +571,99 @@ def discover_films(api_key, cat, d1, d2, max_items):
         if page >= data.get("total_pages", 1) or len(results) >= max_items:
             break
     results = results[:max_items]
-    # Les rubriques "Films USA" et "Films France" excluent les originaux
-    # KO/JA (rubriques dédiées coréennes / animes)
     if cat in ("film_us", "film_fr"):
         results = [r for r in results if (r.get("original_language") or "") not in ("ko", "ja")]
+    return results
+
+
+def analyser_release_dates(det, d1_iso, d2_iso, fallback_release_date=None):
+    """Extrait les dates TMDb par type (3=Cinéma, 4=VOD/Digital, 5=Blu-ray/Physique).
+
+    Priorité géographique : FR, repli US. Conserve la date cinéma la plus ancienne
+    même si elle est antérieure à d1_iso, et détecte les sorties 3/4/5 dans [d1_iso, d2_iso].
+    """
+    by_country = {"FR": {3: [], 4: [], 5: []}, "US": {3: [], 4: [], 5: []}}
+    all_us = []
+    all_fr = []
+    if det:
+        for res in det.get("results", []):
+            iso = res.get("iso_3166_1")
+            for rd in res.get("release_dates", []) or []:
+                rd_date = (rd.get("release_date") or "")[:10]
+                if not rd_date or len(rd_date) != 10:
+                    continue
+                if iso == "US":
+                    all_us.append(rd_date)
+                elif iso == "FR":
+                    all_fr.append(rd_date)
+                t = rd.get("type")
+                if iso in by_country and t in (3, 4, 5):
+                    by_country[iso][t].append(rd_date)
+
+    def pick_earliest(t):
+        for iso in ("FR", "US"):
+            vals = sorted(by_country[iso][t])
+            if vals:
+                return vals[0]
+        return None
+
+    def pick_in_window(t):
+        for iso in ("FR", "US"):
+            vals = sorted(d for d in by_country[iso][t] if d1_iso <= d <= d2_iso)
+            if vals:
+                return vals[0]
+        return None
+
+    date_cinema = pick_earliest(3)
+    if not date_cinema and fallback_release_date and len(fallback_release_date) == 10:
+        date_cinema = fallback_release_date
+
+    return {
+        "date_us": min(all_us) if all_us else None,
+        "date_fr": min(all_fr) if all_fr else None,
+        "date_cinema": date_cinema,
+        "cinema_win": pick_in_window(3),
+        "vod_win": pick_in_window(4),
+        "bluray_win": pick_in_window(5),
+    }
+
+
+def discover_films(api_key, cat, d1, d2, max_items):
+    """Films : sorties cinéma (3), Digital/VOD (4) et Physique/Blu-ray (5)."""
+    cfg = CATEGORIES[cat]
+    d1_iso, d2_iso = d1.isoformat(), d2.isoformat()
+
+    # Passe 1 : sorties premières dans [d1, d2]
+    pass1 = _discover_movie_pages(api_key, cat, {
+        "include_adult": "false",
+        "sort_by": "primary_release_date.asc",
+        "primary_release_date.gte": d1_iso,
+        "primary_release_date.lte": d2_iso,
+        "language": "fr-FR",
+    }, max_items)
+
+    # Passe 2 : sorties VOD (4) et Blu-ray (5) dans [d1, d2], y compris films cinéma plus anciens
+    pass2 = _discover_movie_pages(api_key, cat, {
+        "include_adult": "false",
+        "sort_by": "release_date.asc",
+        "release_date.gte": d1_iso,
+        "release_date.lte": d2_iso,
+        "with_release_type": "4|5",
+        "language": "fr-FR",
+    }, max_items)
+
+    by_id = {}
+    pass1_ids = set()
+    for r in pass1:
+        by_id[r["id"]] = r
+        pass1_ids.add(r["id"])
+    for r in pass2:
+        by_id.setdefault(r["id"], r)
 
     items = []
-    for r in results:
+    for mid, r in by_id.items():
         base = {
-            "tmdb_id": r["id"], "media_type": "movie", "categorie": cat,
+            "tmdb_id": mid, "media_type": "movie", "categorie": cat,
             "pays": ",".join(cfg["pays"]), "pays_plateformes": cfg["pays"],
             "date_sortie": r.get("release_date"),
             "genres": genres_fr(r.get("genre_ids")),
@@ -586,40 +674,33 @@ def discover_films(api_key, cat, d1, d2, max_items):
             "overview": r.get("overview"),
             "poster_path": r.get("poster_path"),
         }
-        # types de sortie réels via release_dates + dates USA / France
-        # Mapping TMDb : 3 = Digital/VOD, 4 = Physical/Blu-ray, 5 = TV
-        det = tmdb_get(api_key, f"/movie/{r['id']}/release_dates")
-        types = set()
-        date_us = date_fr = None
-        if det:
-            for res in det.get("results", []):
-                iso = res.get("iso_3166_1")
-                for rd in res.get("release_dates", []) or []:
-                    t = rd.get("type")
-                    if t in (3, 4, 5):
-                        types.add(t)
-                    rd_date = (rd.get("release_date") or "")[:10]
-                    if not rd_date:
-                        continue
-                    if iso == "US" and (date_us is None or rd_date < date_us):
-                        date_us = rd_date
-                    if iso == "FR" and (date_fr is None or rd_date < date_fr):
-                        date_fr = rd_date
-        base["date_us"] = date_us
-        base["date_fr"] = date_fr
-        if 3 in types:
-            it = dict(base, type_sortie="streaming")  # numérique/VOD/streaming
+        # Mapping TMDb officiel : 3 = Cinéma, 4 = Digital/VOD, 5 = Physique/Blu-ray
+        det = tmdb_get(api_key, f"/movie/{mid}/release_dates")
+        info = analyser_release_dates(det, d1_iso, d2_iso, fallback_release_date=r.get("release_date"))
+        base["date_us"] = info["date_us"]
+        base["date_fr"] = info["date_fr"]
+        base["date_cinema"] = info["date_cinema"]
+
+        emitted = False
+        if info["vod_win"]:
+            it = dict(base, type_sortie="vod", date_sortie=info["vod_win"],
+                      ex_cinema=bool(info["date_cinema"] and info["date_cinema"] < d1_iso))
             items.append(enrichir(api_key, it))
-        if 4 in types:
-            it = dict(base, type_sortie="bluray")
+            emitted = True
+        if info["bluray_win"]:
+            it = dict(base, type_sortie="bluray", date_sortie=info["bluray_win"],
+                      ex_cinema=bool(info["date_cinema"] and info["date_cinema"] < d1_iso))
             items.append(enrichir(api_key, it))
-        if 5 in types:
-            it = dict(base, type_sortie="tv")
+            emitted = True
+        if info["cinema_win"]:
+            it = dict(base, type_sortie="cinema", date_sortie=info["cinema_win"], ex_cinema=False)
             items.append(enrichir(api_key, it))
-        if not types:
-            # pas de release_dates exploitables -> on suppose numérique
-            it = dict(base, type_sortie="vod")
-            items.append(enrichir(api_key, it))
+            emitted = True
+        if not emitted and mid in pass1_ids:
+            rd = r.get("release_date") or ""
+            if not rd or (d1_iso <= rd <= d2_iso):
+                it = dict(base, type_sortie="cinema", ex_cinema=False)
+                items.append(enrichir(api_key, it))
     return items
 
 
@@ -736,10 +817,9 @@ def dates_pays(api_key, it, d1, d2):
 def collecter(api_key, cat, d1, d2, max_items, max_series):
     """Toutes les sorties d'une catégorie sur [d1, d2].
 
-    Filtre strict : on ne garde que les titres dont la sortie PREMIÈRE
-    (release_date pour un film, first_air_date / air_date d'une saison pour
-    une série) est >= d1. Les vieux films qui ne sortent en VOD/Blu-ray que
-    maintenant sont ainsi exclus.
+    Pour les films, inclut les sorties cinéma (3) dans [d1, d2] ainsi que les
+    nouvelles sorties Digital/VOD (4) et Physique/Blu-ray (5) dans [d1, d2]
+    même si la sortie cinéma était antérieure à d1.
     """
     media = CATEGORIES[cat]["media"]
     items = []
@@ -795,9 +875,12 @@ def mois_plage(mois):
 
 
 def formater_item(it):
-    lignes = [f"  • {it['titre']} — {it['date_sortie'] or '?'} ({TYPE_LABELS.get(it['type_sortie'], it['type_sortie'])})"]
+    badge = diffusion_badge(it["type_sortie"])
+    lignes = [f"  • {it['titre']} — {it['date_sortie'] or '?'} ({TYPE_LABELS.get(it['type_sortie'], it['type_sortie'])}) [{badge}]"]
     if it.get("saison"):
         lignes[0] += f" — saison {it['saison']}"
+    if it.get("ex_cinema") and it.get("date_cinema"):
+        lignes.append(f"    🎬 Ex-cinéma : {it['date_cinema']}")
     dp = it.get("dates_pays")
     if dp:
         us = dp.get("US") or "non renseignée"
@@ -852,6 +935,9 @@ def mode_check(api_key, jours, max_items, max_series):
                 "pays": it["pays"],
                 "type_sortie": it["type_sortie"],
                 "type_sortie_label": TYPE_LABELS.get(it["type_sortie"], it["type_sortie"]),
+                "diffusion_badge": diffusion_badge(it["type_sortie"]),
+                "date_cinema": it.get("date_cinema"),
+                "ex_cinema": bool(it.get("ex_cinema")),
                 "titre": it["titre"],
                 "genres": it.get("genres"),
                 "date_sortie": it["date_sortie"],
@@ -954,6 +1040,9 @@ def mode_site(api_key, mois, max_items, max_series):
                 "trailer_url": it.get("trailer") or "",
                 "poster_url": poster,
                 "type_sortie": TYPE_LABELS.get(it["type_sortie"], it["type_sortie"]),
+                "diffusion_badge": diffusion_badge(it["type_sortie"]),
+                "date_cinema": it.get("date_cinema") or "",
+                "ex_cinema": bool(it.get("ex_cinema")),
                 "provider_logos": it.get("provider_logos") or {},
                 "cle": f"{it['tmdb_id']}|{it['type_sortie']}",
             })
