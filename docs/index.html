@@ -193,8 +193,22 @@ function itemDiffBadge(it) {
   return "📺 Streaming";
 }
 
+function itemDiffBadges(it) {
+  if (Array.isArray(it.diffusion_badges) && it.diffusion_badges.length) return it.diffusion_badges;
+  return [itemDiffBadge(it)];
+}
+
+function releaseDatesHtml(it) {
+  const parts = [];
+  if (it.date_cinema) parts.push(`🎬 Cinéma : ${it.date_cinema}`);
+  if (it.date_vod) parts.push(`📀 VOD : ${it.date_vod}`);
+  if (it.date_bluray) parts.push(`💿 Blu-ray : ${it.date_bluray}`);
+  if (!parts.length) return `📅 ${it.date_sortie || "?"}`;
+  return parts.join("<br>");
+}
+
 function badgeHtml(it) {
-  const diff = `<span class="badge">${itemDiffBadge(it)}</span>`;
+  const diff = itemDiffBadges(it).map(d => `<span class="badge">${d}</span>`).join(" ");
   const p = it.plateforme;
   if (!p) return `${tierBadgeHtml(it)} ${diff}`;
   if (p === "Plateforme à confirmer") return `${tierBadgeHtml(it)} ${diff} <span class="badge plat-none">📺 À confirmer</span>`;
@@ -326,10 +340,27 @@ function render() {
 
   let items = (DATA.items || []).filter(i =>
     (catFilter === "Toutes" || i.categorie_label === catFilter) &&
-    (diffFilter === "Toutes" || itemDiffBadge(i) === diffFilter) &&
+    (diffFilter === "Toutes" || itemDiffBadges(i).includes(diffFilter)) &&
     (monthFilter === "Tous" || i.mois === monthFilter) &&
     (platFilter === "Toutes" || (i.plateforme || "Plateforme à confirmer") === platFilter)
   );
+  if (monthFilter === "Tous") {
+    const byKey = new Map();
+    for (const i of items) {
+      const tid = i.tmdb_id || (i.cle || "").split("|")[0];
+      const gk = tid ? `${tid}|${i.categorie || ""}` : itemKey(i);
+      if (!byKey.has(gk)) {
+        byKey.set(gk, { ...i, diffusion_badges: [...itemDiffBadges(i)] });
+      } else {
+        const cur = byKey.get(gk);
+        if (!cur.date_cinema && i.date_cinema) cur.date_cinema = i.date_cinema;
+        if (!cur.date_vod && i.date_vod) cur.date_vod = i.date_vod;
+        if (!cur.date_bluray && i.date_bluray) cur.date_bluray = i.date_bluray;
+        cur.diffusion_badges = [...new Set([...cur.diffusion_badges, ...itemDiffBadges(i)])];
+      }
+    }
+    items = [...byKey.values()];
+  }
   if (view === "toutes") items = items.filter(i => !ignores.includes(itemKey(i)));
   else if (view === "avoir") items = items.filter(i => avoir.includes(itemKey(i)));
   else items = items.filter(i => ignores.includes(itemKey(i)));
@@ -386,7 +417,7 @@ function render() {
     body.innerHTML = `
       <div class="cat">${catIcon(it.categorie_label)} ${it.categorie_label || ""}</div>
       <div class="title">${it.titre || ""}</div>
-      <div class="meta">📅 ${it.date_sortie || "?"}${it.ex_cinema && it.date_cinema ? " · 🎬 ex-cinéma " + it.date_cinema : ""}${it.genre_fr ? " · 🏷️ " + it.genre_fr : ""}</div>
+      <div class="meta">${releaseDatesHtml(it)}${it.genre_fr ? "<br>🏷️ " + it.genre_fr : ""}</div>
       ${ratingHtml(it)}
       ${badgeHtml(it)}
       ${it.resume_fr ? `<div class="resume">${it.resume_fr}</div><button class="toggle" onclick="const c=this.previousElementSibling;c.style.webkitLineClamp=c.style.webkitLineClamp==='unset'?'4':'unset';">voir plus / moins</button>` : ""}

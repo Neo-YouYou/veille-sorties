@@ -662,6 +662,8 @@ def analyser_release_dates(det, d1_iso, d2_iso, fallback_release_date=None):
         "date_us": min(all_us) if all_us else None,
         "date_fr": min(all_fr) if all_fr else None,
         "date_cinema": date_cinema,
+        "date_vod": pick_earliest(4),
+        "date_bluray": pick_earliest(5),
         "cinema_win": pick_in_window(3),
         "vod_win": pick_in_window(4),
         "bluray_win": pick_in_window(5),
@@ -736,6 +738,8 @@ def discover_films(api_key, cat, d1, d2, max_items, exclude_keys=None):
         if len(items) >= cap_items:
             break
         mid = r["id"]
+        if mid in exclude_keys:
+            continue
         vcount = int(r.get("vote_count") or 0)
         vavg = round(float(r["vote_average"]), 1) if (vcount > 0 and r.get("vote_average") is not None) else None
         pop = round(float(r.get("popularity") or 0.0), 1)
@@ -748,6 +752,7 @@ def discover_films(api_key, cat, d1, d2, max_items, exclude_keys=None):
                                     "title": r.get("title"),
                                     "original_language": r.get("original_language"),
                                     "media_type": "movie"}),
+            "titre_original": r.get("original_title") or "",
             "overview": r.get("overview"),
             "poster_path": r.get("poster_path"),
             "vote_average": vavg,
@@ -760,27 +765,42 @@ def discover_films(api_key, cat, d1, d2, max_items, exclude_keys=None):
         base["date_us"] = info["date_us"]
         base["date_fr"] = info["date_fr"]
         base["date_cinema"] = info["date_cinema"]
+        base["date_vod"] = info["vod_win"] or info["date_vod"]
+        base["date_bluray"] = info["bluray_win"] or info["date_bluray"]
 
-        pending = []
-        if info["vod_win"]:
-            pending.append(dict(base, type_sortie="vod", date_sortie=info["vod_win"],
-                                ex_cinema=bool(info["date_cinema"] and info["date_cinema"] < d1_iso)))
-        if info["bluray_win"]:
-            pending.append(dict(base, type_sortie="bluray", date_sortie=info["bluray_win"],
-                                ex_cinema=bool(info["date_cinema"] and info["date_cinema"] < d1_iso)))
+        types_win = []
+        dates_win = []
         if info["cinema_win"]:
-            pending.append(dict(base, type_sortie="cinema", date_sortie=info["cinema_win"], ex_cinema=False))
-        if not pending and mid in pass1_ids:
+            types_win.append("cinema")
+            dates_win.append(info["cinema_win"])
+        if info["vod_win"]:
+            types_win.append("vod")
+            dates_win.append(info["vod_win"])
+        if info["bluray_win"]:
+            types_win.append("bluray")
+            dates_win.append(info["bluray_win"])
+        if not types_win and mid in pass1_ids:
             rd = r.get("release_date") or ""
             if not rd or (d1_iso <= rd <= d2_iso):
-                pending.append(dict(base, type_sortie="cinema", ex_cinema=False))
+                types_win.append("cinema")
+                if rd:
+                    dates_win.append(rd)
+        if not types_win:
+            continue
 
-        for it in pending:
-            if len(items) >= cap_items:
-                break
-            if (mid, it["type_sortie"]) in exclude_keys:
-                continue
-            items.append(enrichir(api_key, it))
+        primary_type = types_win[0]
+        primary_date = min(dates_win) if dates_win else r.get("release_date")
+        ex_cin = bool(info["date_cinema"] and info["date_cinema"] < d1_iso and ("vod" in types_win or "bluray" in types_win))
+        badges = list(dict.fromkeys(diffusion_badge(t) for t in types_win))
+        it = dict(
+            base,
+            type_sortie=primary_type,
+            types_sortie=types_win,
+            diffusion_badges=badges,
+            date_sortie=primary_date,
+            ex_cinema=ex_cin,
+        )
+        items.append(enrichir(api_key, it))
     return items
 
 
@@ -929,7 +949,7 @@ def collecter(api_key, cat, d1, d2, max_items, max_series, exclude_keys=None):
         ds = it.get("date_sortie") or ""
         if ds and ds < d1.isoformat():
             continue  # sortie première trop ancienne -> exclu
-        k = (it["tmdb_id"], it["type_sortie"])
+        k = it["tmdb_id"] if media == "movie" else (it["tmdb_id"], it["type_sortie"])
         if k not in vus:
             vus.add(k)
             uniq.append(it)
@@ -990,7 +1010,7 @@ def mode_bulletin(api_key, mois, max_items, max_series):
     for cat, cfg in CATEGORIES.items():
         items = collecter(api_key, cat, d1, d2, max_items, max_series, exclude_keys=seen_us if cat == "film_us" else None)
         if cat == "film_us_majeur":
-            seen_us.update((it["tmdb_id"], it["type_sortie"]) for it in items)
+            seen_us.update(it["tmdb_id"] for it in items)
         print(f"\n### {cfg['label']} ({len(items)})")
         if not items:
             print("  (aucune sortie détectée)")
@@ -1009,7 +1029,7 @@ def mode_check(api_key, jours, max_items, max_series):
     for cat, cfg in CATEGORIES.items():
         items_cat = collecter(api_key, cat, d1, d2, max_items, max_series, exclude_keys=seen_us if cat == "film_us" else None)
         if cat == "film_us_majeur":
-            seen_us.update((it["tmdb_id"], it["type_sortie"]) for it in items_cat)
+            seen_us.update(it["tmdb_id"] for it in items_cat)
         for it in items_cat:
             if deja_envoye(conn, it["tmdb_id"], it["media_type"], it["type_sortie"]):
                 continue
@@ -1116,17 +1136,20 @@ def mode_site(api_key, mois, max_items, max_series):
     for cat, cfg in CATEGORIES.items():
         items_cat = collecter(api_key, cat, d1, d2, max_items, max_series, exclude_keys=seen_us if cat == "film_us" else None)
         if cat == "film_us_majeur":
-            seen_us.update((it["tmdb_id"], it["type_sortie"]) for it in items_cat)
+            seen_us.update(it["tmdb_id"] for it in items_cat)
         for it in items_cat:
             poster = it.get("poster_url") or ""
             if not poster and it.get("poster_path"):
                 poster = f"https://image.tmdb.org/t/p/w500{it['poster_path']}"
             items.append({
+                "tmdb_id": it["tmdb_id"],
                 "titre": it["titre"],
+                "titre_original": it.get("titre_original") or "",
                 "categorie": cat,
                 "categorie_label": cfg["label"],
                 "genre_fr": it.get("genres") or "",
                 "plateforme": it.get("plateforme") or (", ".join(it["plateformes"]) if it.get("plateformes") else "Plateforme à confirmer"),
+                "plateformes": it.get("plateformes") or [],
                 "plateforme_ou_format": ", ".join(it["plateformes"]) or TYPE_LABELS.get(it["type_sortie"], it["type_sortie"]),
                 "date_sortie": it.get("date_sortie"),
                 "mois": (it.get("date_sortie") or "")[:7],
@@ -1134,14 +1157,18 @@ def mode_site(api_key, mois, max_items, max_series):
                 "trailer_url": it.get("trailer") or "",
                 "poster_url": poster,
                 "type_sortie": TYPE_LABELS.get(it["type_sortie"], it["type_sortie"]),
+                "types_sortie": it.get("types_sortie") or [it["type_sortie"]],
                 "diffusion_badge": diffusion_badge(it["type_sortie"]),
+                "diffusion_badges": it.get("diffusion_badges") or [diffusion_badge(it["type_sortie"])],
                 "date_cinema": it.get("date_cinema") or "",
+                "date_vod": it.get("date_vod") or "",
+                "date_bluray": it.get("date_bluray") or "",
                 "ex_cinema": bool(it.get("ex_cinema")),
                 "vote_average": it.get("vote_average"),
                 "vote_count": int(it.get("vote_count") or 0),
                 "popularity": it.get("popularity") or 0.0,
                 "provider_logos": it.get("provider_logos") or {},
-                "cle": f"{it['tmdb_id']}|{it['type_sortie']}",
+                "cle": f"{it['tmdb_id']}|{cat}",
             })
 
     data = {
