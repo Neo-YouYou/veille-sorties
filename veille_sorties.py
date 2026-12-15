@@ -888,14 +888,16 @@ def _git(args, timeout=120):
 
 
 def publier_git():
-    """Commit + push de docs/ si data.json a changé ; jamais bloquant."""
+    """Commit + push de docs/ si data.json a changé ; push avec jusqu'à 3
+    tentatives (pause de 15 s entre chaque) ; jamais bloquant pour le script."""
+    import time
     if not (BASE_DIR / ".git").exists():
         print("Git : pas de dépôt local, push ignoré")
         return
     _git(["add", "docs/data.json", "docs/index.html"])
     rc, _ = _git(["diff", "--cached", "--quiet"])
     if rc == 0:
-        print("Git : data.json inchangé, pas de commit")
+        print("Git : docs/ inchangé, pas de commit")
         return
     rc, out = _git(["commit", "-m",
                     f"Site : mise à jour data.json {datetime.now().isoformat(timespec='seconds')}"])
@@ -904,8 +906,16 @@ def publier_git():
     if rc != 0:
         print("Git : pas de remote origin, push ignoré")
         return
-    rc, out = _git(["push", "origin", "main"], timeout=180)
-    print("Git push :", "OK" if rc == 0 else f"échec ({out[:200]})")
+    for essai in range(1, 4):
+        rc, out = _git(["push", "origin", "main"], timeout=180)
+        if rc == 0:
+            print("Git push : OK")
+            return
+        print(f"Git push : tentative {essai}/3 échouée ({out[:200]})")
+        if essai < 3:
+            time.sleep(15)
+    print("Git push : ÉCHEC APRÈS 3 TENTATIVES — commit conservé localement, "
+          "relancer 'git push origin main' plus tard")
 
 
 def mode_site(api_key, mois, max_items, max_series):
