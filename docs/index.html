@@ -130,6 +130,52 @@ const LS_AVOIR = "veille_sorties_avoir", LS_IGNORES = "veille_sorties_ignores";
 function lsGet(k) { try { return JSON.parse(localStorage.getItem(k) || "[]"); } catch (e) { return []; } }
 function lsSet(k, v) { try { localStorage.setItem(k, JSON.stringify(v)); } catch (e) {} }
 const itemKey = it => it.cle || `${it.titre}|${it.categorie}|${it.date_sortie}`;
+const itemTid = it => {
+  if (it && it.tmdb_id != null && String(it.tmdb_id) !== "") return String(it.tmdb_id);
+  const first = String((it && it.cle) || "").split("|")[0];
+  return /^\d+$/.test(first) ? first : "";
+};
+const extractTid = k => {
+  const first = String(k || "").split("|")[0];
+  return /^\d+$/.test(first) ? first : "";
+};
+
+function migrateSavedKeys(items) {
+  const knownKeys = new Set(items.map(itemKey));
+  const byTid = new Map();
+  const byTitle = new Map();
+  for (const it of items) {
+    const k = itemKey(it);
+    const tid = itemTid(it);
+    if (tid && !byTid.has(tid)) byTid.set(tid, k);
+    const tl = (it.titre || "").trim().toLowerCase();
+    if (tl && !byTitle.has(tl)) byTitle.set(tl, k);
+  }
+  const resolveList = (rawList) => {
+    const out = [];
+    for (const k of (Array.isArray(rawList) ? rawList : [])) {
+      if (knownKeys.has(k)) { out.push(k); continue; }
+      const s = String(k || "");
+      const p0 = s.split("|")[0];
+      if (/^\d+$/.test(p0) && byTid.has(p0)) { out.push(byTid.get(p0)); continue; }
+      const tl = p0.trim().toLowerCase();
+      if (s.includes("|") && tl && byTitle.has(tl)) { out.push(byTitle.get(tl)); continue; }
+      out.push(s); // conserver sans supprimer les entrées non retrouvées
+    }
+    return [...new Set(out)];
+  };
+
+  const rawA = lsGet(LS_AVOIR), rawI = lsGet(LS_IGNORES);
+  if (rawA.length && !localStorage.getItem(LS_AVOIR + "_bak_v1")) lsSet(LS_AVOIR + "_bak_v1", rawA);
+  if (rawI.length && !localStorage.getItem(LS_IGNORES + "_bak_v1")) lsSet(LS_IGNORES + "_bak_v1", rawI);
+
+  const migA = resolveList(rawA);
+  const migASet = new Set(migA);
+  const migI = resolveList(rawI).filter(x => !migASet.has(x));
+
+  if (JSON.stringify(migA) !== JSON.stringify(rawA)) lsSet(LS_AVOIR, migA);
+  if (JSON.stringify(migI) !== JSON.stringify(rawI)) lsSet(LS_IGNORES, migI);
+}
 
 // --- Mini-logos plateformes : monogrammes SVG/intégrés, repli sans dépendance externe ---
 const PLAT_RULES = [
@@ -230,6 +276,7 @@ async function boot() {
     return;
   }
   const items = DATA.items || [];
+  migrateSavedKeys(items);
   document.getElementById("sub").textContent =
     `${items.length} sorties — généré le ${(DATA.genere_le || "").slice(0, 16).replace("T", " ")}`;
 
@@ -308,20 +355,22 @@ async function boot() {
     this.value = "";
   });
 
-  // Boutons À voir / Ignorer (délégation d'événements)
+  // Boutons À voir / Ignorer (délégation d'événements, nettoyage des éventuelles clés legacy)
   document.getElementById("grid").addEventListener("click", e => {
     const b = e.target.closest("button[data-act]");
     if (!b) return;
     const k = b.dataset.key;
+    const tid = extractTid(k);
+    const sameEntry = x => x === k || (tid && extractTid(x) === tid);
     let avoir = lsGet(LS_AVOIR), ignores = lsGet(LS_IGNORES);
     if (b.dataset.act === "avoir") {
-      if (avoir.includes(k)) avoir = avoir.filter(x => x !== k);
-      else { avoir.push(k); ignores = ignores.filter(x => x !== k); }
+      if (avoir.some(sameEntry)) avoir = avoir.filter(x => !sameEntry(x));
+      else { avoir.push(k); ignores = ignores.filter(x => !sameEntry(x)); }
     } else {
-      if (ignores.includes(k)) ignores = ignores.filter(x => x !== k);
-      else { ignores.push(k); avoir = avoir.filter(x => x !== k); }
+      if (ignores.some(sameEntry)) ignores = ignores.filter(x => !sameEntry(x));
+      else { ignores.push(k); avoir = avoir.filter(x => !sameEntry(x)); }
     }
-    lsSet(LS_AVOIR, avoir); lsSet(LS_IGNORES, ignores);
+    lsSet(LS_AVOIR, [...new Set(avoir)]); lsSet(LS_IGNORES, [...new Set(ignores)]);
     render();
   });
 
@@ -333,10 +382,34 @@ function setActive(row, btn) {
   btn.classList.add("active");
 }
 
+function dedupeAcrossMonths(list) {
+  const byKey = new Map();
+  for (const i of list) {
+    const tid = itemTid(i);
+    const gk = tid ? `${tid}|${i.categorie || ""}` : itemKey(i);
+    if (!byKey.has(gk)) {
+      byKey.set(gk, { ...i, diffusion_badges: [...itemDiffBadges(i)] });
+    } else {
+      const cur = byKey.get(gk);
+      if (!cur.date_cinema && i.date_cinema) cur.date_cinema = i.date_cinema;
+      if (!cur.date_vod && i.date_vod) cur.date_vod = i.date_vod;
+      if (!cur.date_bluray && i.date_bluray) cur.date_bluray = i.date_bluray;
+      cur.diffusion_badges = [...new Set([...cur.diffusion_badges, ...itemDiffBadges(i)])];
+    }
+  }
+  return [...byKey.values()];
+}
+
 function render() {
   const avoir = lsGet(LS_AVOIR), ignores = lsGet(LS_IGNORES);
-  document.getElementById("cnt-a").textContent = avoir.length;
-  document.getElementById("cnt-i").textContent = ignores.length;
+  const avoirSet = new Set(avoir), ignoresSet = new Set(ignores);
+  const avoirTids = new Set(avoir.map(extractTid).filter(Boolean));
+  const ignoresTids = new Set(ignores.map(extractTid).filter(Boolean));
+  const matchesList = (it, kSet, tSet) => kSet.has(itemKey(it)) || (itemTid(it) && tSet.has(itemTid(it)));
+
+  const allUnique = dedupeAcrossMonths(DATA.items || []);
+  document.getElementById("cnt-a").textContent = allUnique.filter(i => matchesList(i, avoirSet, avoirTids)).length;
+  document.getElementById("cnt-i").textContent = allUnique.filter(i => matchesList(i, ignoresSet, ignoresTids)).length;
 
   let items = (DATA.items || []).filter(i =>
     (catFilter === "Toutes" || i.categorie_label === catFilter) &&
@@ -344,26 +417,10 @@ function render() {
     (monthFilter === "Tous" || i.mois === monthFilter) &&
     (platFilter === "Toutes" || (i.plateforme || "Plateforme à confirmer") === platFilter)
   );
-  if (monthFilter === "Tous") {
-    const byKey = new Map();
-    for (const i of items) {
-      const tid = i.tmdb_id || (i.cle || "").split("|")[0];
-      const gk = tid ? `${tid}|${i.categorie || ""}` : itemKey(i);
-      if (!byKey.has(gk)) {
-        byKey.set(gk, { ...i, diffusion_badges: [...itemDiffBadges(i)] });
-      } else {
-        const cur = byKey.get(gk);
-        if (!cur.date_cinema && i.date_cinema) cur.date_cinema = i.date_cinema;
-        if (!cur.date_vod && i.date_vod) cur.date_vod = i.date_vod;
-        if (!cur.date_bluray && i.date_bluray) cur.date_bluray = i.date_bluray;
-        cur.diffusion_badges = [...new Set([...cur.diffusion_badges, ...itemDiffBadges(i)])];
-      }
-    }
-    items = [...byKey.values()];
-  }
-  if (view === "toutes") items = items.filter(i => !ignores.includes(itemKey(i)));
-  else if (view === "avoir") items = items.filter(i => avoir.includes(itemKey(i)));
-  else items = items.filter(i => ignores.includes(itemKey(i)));
+  if (monthFilter === "Tous") items = dedupeAcrossMonths(items);
+  if (view === "toutes") items = items.filter(i => !matchesList(i, ignoresSet, ignoresTids));
+  else if (view === "avoir") items = items.filter(i => matchesList(i, avoirSet, avoirTids));
+  else items = items.filter(i => matchesList(i, ignoresSet, ignoresTids));
 
   if (sortMode === "pop") {
     items = [...items].sort((a, b) => Number(b.popularity || 0) - Number(a.popularity || 0));
@@ -388,7 +445,7 @@ function render() {
 
   for (const it of items) {
     const k = itemKey(it);
-    const inA = avoir.includes(k), inI = ignores.includes(k);
+    const inA = matchesList(it, avoirSet, avoirTids), inI = matchesList(it, ignoresSet, ignoresTids);
     const card = document.createElement("div");
     card.className = "card";
 
@@ -451,6 +508,7 @@ function importChoices(file) {
       const i2 = Array.isArray(d.ignores) ? d.ignores : [];
       lsSet(LS_AVOIR, [...new Set([...lsGet(LS_AVOIR), ...a2])]);
       lsSet(LS_IGNORES, [...new Set([...lsGet(LS_IGNORES), ...i2])]);
+      migrateSavedKeys(DATA.items || []);
       render();
     } catch (e) { alert("Fichier JSON invalide"); }
   };
